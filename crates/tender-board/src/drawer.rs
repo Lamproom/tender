@@ -795,6 +795,12 @@ impl Board {
 
     fn render_credit_cards(self: &Rc<Self>, snap: &Snapshot, now: chrono::DateTime<Utc>) {
         let on_open = self.open_detail_fn();
+        let w = Rc::downgrade(self);
+        let on_login: OnKey = Rc::new(move |key: &str| {
+            if let Some(d) = w.upgrade() {
+                d.login(key);
+            }
+        });
         let mut group = String::new();
         for v in &snap.credits {
             if v.group != group {
@@ -806,7 +812,7 @@ impl Board {
                 self.content.append(&label(&title, &["section"]));
             }
             self.content
-                .append(&credits_ui::service_card(v, now, &on_open));
+                .append(&credits_ui::service_card(v, now, &on_open, &on_login));
         }
     }
 

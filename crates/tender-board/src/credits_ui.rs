@@ -181,11 +181,43 @@ fn clickable(w: &gtk::Box, key: &str, on_open: &OnKey) {
     w.set_cursor_from_name(Some("pointer"));
     let click = gtk::GestureClick::new();
     let (key, on_open) = (key.to_string(), on_open.clone());
-    click.connect_released(move |_, _, _, _| on_open(&key));
+    click.connect_released(move |g, _, x, y| {
+        // A button on the card (Log in) does its own thing; only the rest opens the detail.
+        let on_button = g
+            .widget()
+            .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT))
+            .is_some_and(|p| {
+                p.is::<gtk::Button>() || p.ancestor(gtk::Button::static_type()).is_some()
+            });
+        if !on_button {
+            on_open(&key);
+        }
+    });
     w.add_controller(click);
 }
 
-pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk::Box {
+/// The Log in button for a service tender isn't signed in to.
+fn login_button(key: &str, on_login: &OnKey) -> gtk::Box {
+    let wrap = hbox(0);
+    // `.actions` gives it the drawer's button look.
+    wrap.add_css_class("actions");
+    let (key, on_login) = (key.to_string(), on_login.clone());
+    let b = action("Log in", move || on_login(&key));
+    b.add_css_class("caution");
+    b.set_valign(gtk::Align::Center);
+    b.set_tooltip_text(Some(
+        "Sign in on the service's site, once, so tender can read it",
+    ));
+    wrap.append(&b);
+    wrap
+}
+
+pub fn service_card(
+    v: &ServiceView,
+    now: DateTime<Utc>,
+    on_open: &OnKey,
+    on_login: &OnKey,
+) -> gtk::Box {
     let card = vbox(6);
     card.add_css_class("tile");
     if matches!(v.freshness, Freshness::Stale | Freshness::Unknown) {
@@ -196,6 +228,9 @@ pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk
     let top = hbox(6);
     top.append(&label(&v.name, &["meter-title"]));
     top.append(&pill(v, now));
+    if v.signed_out {
+        top.append(&login_button(&v.key, on_login));
+    }
     top.append(&spacer());
     if has_dl {
         top.append(&label(v.plan.as_deref().unwrap_or(""), &["small", "dim"]));
@@ -597,13 +632,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     head.append(&action("‹ Overview", move || back()));
     head.append(&spacer());
     if v.signed_out {
-        let (login, key) = (acts.login.clone(), v.key.clone());
-        let b = action("Log in", move || login(&key));
-        b.add_css_class("caution");
-        b.set_tooltip_text(Some(
-            "Sign in on the service's site, once, so tender can read it",
-        ));
-        head.append(&b);
+        head.append(&login_button(&v.key, &acts.login));
     }
     head.append(&pill(v, now));
     out.push(head.upcast());
