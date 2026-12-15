@@ -300,7 +300,7 @@ fn login(rest: &[String]) -> Result<i32> {
             note!("{e:#}");
         }
     };
-    if let Some(url) = suno::pending_login(&ctx.paths) {
+    if let Some(suno::Waiting { url, .. }) = suno::pending_login(&ctx.paths) {
         // Pressed again while the first one waits: bring its page back instead of starting over.
         say!("Already waiting for you to approve tender on Suno. Its page again:\n  {url}");
         browse(&url);

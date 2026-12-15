@@ -309,6 +309,8 @@ pub struct ServiceView {
     pub signed_out: bool,
     /// A sign-in is waiting for the owner to approve it in a browser.
     pub login_pending: bool,
+    /// When that sign-in stops waiting.
+    pub login_until: Option<DateTime<Utc>>,
     pub plan: Option<String>,
     pub url: Option<String>,
     /// Credits left, less any spends reported since the reading.
@@ -654,6 +656,7 @@ pub fn view(
         reader: c.reader(key).to_string(),
         signed_out: false,
         login_pending: false,
+        login_until: None,
         plan: latest
             .and_then(|r| r.plan.clone())
             .or_else(|| c.plan.clone()),

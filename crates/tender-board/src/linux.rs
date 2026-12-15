@@ -101,6 +101,9 @@ fn watch(paths: &Paths, tx: &Sender<Msg>) -> Vec<gio::FileMonitor> {
             paths.ledger_file(),
             paths.credits_file(),
             paths.credits_ledger_file(),
+            // A sign-in starting, finishing or giving up changes what the Suno card says.
+            paths.suno_login_file(),
+            paths.suno_auth_file(),
         ],
         send(|| Msg::Refresh),
     );

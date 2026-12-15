@@ -206,8 +206,16 @@ struct Pending {
     started: DateTime<Utc>,
 }
 
-/// The approval page of a sign-in still waiting for the owner, if one is.
-pub fn pending_login(paths: &Paths) -> Option<String> {
+/// A sign-in still waiting for the owner to approve it.
+pub struct Waiting {
+    /// Its approval page.
+    pub url: String,
+    /// When it stops waiting.
+    pub until: DateTime<Utc>,
+}
+
+/// The sign-in still waiting for the owner, if one is.
+pub fn pending_login(paths: &Paths) -> Option<Waiting> {
     let raw = std::fs::read_to_string(paths.suno_login_file()).ok()?;
     let p: Pending = serde_json::from_str(&raw).ok()?;
     let fresh = Utc::now() - p.started < Duration::seconds(LOGIN_WAIT_SECS as i64 + 30);
@@ -216,7 +224,10 @@ pub fn pending_login(paths: &Paths) -> Option<String> {
     let alive = Path::new(&format!("/proc/{}", p.pid)).exists();
     #[cfg(not(target_os = "linux"))]
     let alive = true;
-    (fresh && alive).then_some(p.url)
+    (fresh && alive).then(|| Waiting {
+        url: p.url,
+        until: p.started + Duration::seconds(LOGIN_WAIT_SECS as i64),
+    })
 }
 
 /// Removes `suno-login.json` when the sign-in it describes stops waiting.
