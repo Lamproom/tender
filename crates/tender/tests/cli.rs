@@ -1030,7 +1030,7 @@ fn sign_in(rig: &Rig) -> String {
     let listed: Value = serde_json::from_str(&rig.expect(0, &["credits", "--json"])).unwrap();
     assert_eq!(listed["services"][0]["login_pending"], json!(true));
     assert_eq!(param("code_challenge_method"), "S256");
-    assert_eq!(param("scope"), "profile:read offline_access");
+    assert_eq!(param("scope"), "api:v0 profile:read offline_access");
     let back = param("redirect_uri");
     let addr = back
         .strip_prefix("http://")

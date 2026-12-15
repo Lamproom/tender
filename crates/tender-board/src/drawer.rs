@@ -106,6 +106,8 @@ fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>, ok_note: Option<String>) {
             }
             Ok(out) => {
                 let err = String::from_utf8_lossy(&out.stderr);
+                // The notice fades; board.log keeps the whole answer for later.
+                eprintln!("tender {} failed:\n{}", args.join(" "), err.trim_end());
                 let msg = err
                     .lines()
                     .last()

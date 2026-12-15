@@ -22,8 +22,10 @@ use crate::store::{FileLock, write_atomic_private};
 
 const API_ROOT: &str = "https://api.suno.com";
 const AUTH_ROOT: &str = "https://studio-api-prod.suno.com/api/v2/external/oauth";
-/// Enough to read the balance and keep reading it; nothing that spends.
-const SCOPE: &str = "profile:read offline_access";
+/// Enough to read the balance and keep reading it; nothing that spends. Every `/v0` call,
+/// `/v0/account/usage` included, needs `api:v0`; spending needs `credits:spend` on top, which
+/// tender never asks for.
+const SCOPE: &str = "api:v0 profile:read offline_access";
 /// Refresh this long before the token runs out, so a read never races its expiry.
 const REFRESH_EARLY_SECS: i64 = 120;
 /// How long a sign-in waits for the owner to approve it in the browser.
@@ -520,7 +522,15 @@ pub fn read(paths: &Paths, ep: &Endpoints, now: DateTime<Utc>) -> Result<Reading
                 refresh(paths, ep, &mut token, now)?;
                 renewed = true;
             }
-            _ if status == 401 => return Err(signed_out(paths, "no longer accepts the sign-in")),
+            other if status == 401 => {
+                return Err(signed_out(
+                    paths,
+                    &format!(
+                        "no longer accepts the sign-in ({})",
+                        token.scrub(&short(&other))
+                    ),
+                ));
+            }
             other => bail!(
                 "reading the Suno balance: HTTP {status}: {}",
                 token.scrub(&short(&other))
