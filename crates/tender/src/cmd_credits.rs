@@ -293,16 +293,30 @@ fn login(rest: &[String]) -> Result<i32> {
         .first()
         .ok_or_else(|| usage("usage: tender credits login <service> [--no-browser]"))?;
     login_service(&ctx, key, "login")?;
+    let browse = |url: &str| {
+        if !a.flag("--no-browser")
+            && let Err(e) = open_url(url)
+        {
+            note!("{e:#}");
+        }
+    };
+    if let Some(url) = suno::pending_login(&ctx.paths) {
+        // Pressed again while the first one waits: bring its page back instead of starting over.
+        say!("Already waiting for you to approve tender on Suno. Its page again:\n  {url}");
+        browse(&url);
+        return Ok(0);
+    }
     let ep = suno::Endpoints::from_env()?;
     let pending = suno::Login::start(&ep)?;
+    let _mark = pending.announce(&ctx.paths)?;
     say!("Approve tender on Suno to let it read your balance (read-only, it can't spend).");
     say!("If no browser opens, visit:\n  {}", pending.url);
-    if !a.flag("--no-browser")
-        && let Err(e) = open_url(&pending.url)
-    {
-        note!("{e:#}");
-    }
-    pending.finish(&ctx.paths, &ep, std::time::Duration::from_secs(300))?;
+    browse(&pending.url);
+    pending.finish(
+        &ctx.paths,
+        &ep,
+        std::time::Duration::from_secs(suno::LOGIN_WAIT_SECS),
+    )?;
     say!("Signed in to Suno.");
     let now = Utc::now();
     match suno::read(&ctx.paths, &ep, now) {

@@ -26,6 +26,8 @@ const AUTH_ROOT: &str = "https://studio-api-prod.suno.com/api/v2/external/oauth"
 const SCOPE: &str = "profile:read offline_access";
 /// Refresh this long before the token runs out, so a read never races its expiry.
 const REFRESH_EARLY_SECS: i64 = 120;
+/// How long a sign-in waits for the owner to approve it in the browser.
+pub const LOGIN_WAIT_SECS: u64 = 600;
 
 /// RFC 3986 unreserved characters stay as they are; everything else is escaped.
 const QUERY: &AsciiSet = &NON_ALPHANUMERIC
@@ -196,6 +198,36 @@ fn short(body: &Result<Value, String>) -> String {
     text.chars().take(200).collect()
 }
 
+/// What `suno-login.json` says about a sign-in waiting in another process.
+#[derive(Serialize, Deserialize)]
+struct Pending {
+    url: String,
+    pid: u32,
+    started: DateTime<Utc>,
+}
+
+/// The approval page of a sign-in still waiting for the owner, if one is.
+pub fn pending_login(paths: &Paths) -> Option<String> {
+    let raw = std::fs::read_to_string(paths.suno_login_file()).ok()?;
+    let p: Pending = serde_json::from_str(&raw).ok()?;
+    let fresh = Utc::now() - p.started < Duration::seconds(LOGIN_WAIT_SECS as i64 + 30);
+    // A crash leaves the file behind; a process that is gone isn't waiting.
+    #[cfg(target_os = "linux")]
+    let alive = Path::new(&format!("/proc/{}", p.pid)).exists();
+    #[cfg(not(target_os = "linux"))]
+    let alive = true;
+    (fresh && alive).then_some(p.url)
+}
+
+/// Removes `suno-login.json` when the sign-in it describes stops waiting.
+pub struct PendingMark(std::path::PathBuf);
+
+impl Drop for PendingMark {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 /// A sign-in waiting for the owner to approve it in a browser.
 pub struct Login {
     pub url: String,
@@ -263,6 +295,18 @@ impl Login {
             verifier,
             state,
         })
+    }
+
+    /// Tell the drawer this sign-in is waiting, until the returned mark is dropped.
+    pub fn announce(&self, paths: &Paths) -> Result<PendingMark> {
+        let path = paths.suno_login_file();
+        let p = Pending {
+            url: self.url.clone(),
+            pid: std::process::id(),
+            started: Utc::now(),
+        };
+        write_atomic_private(&path, serde_json::to_string(&p)?.as_bytes())?;
+        Ok(PendingMark(path))
     }
 
     /// Wait for the browser to come back, trade the code for a token, and save it.

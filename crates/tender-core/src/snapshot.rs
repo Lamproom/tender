@@ -44,6 +44,7 @@ pub fn load_credits(ctx: &Ctx, now: DateTime<Utc>) -> (Vec<ServiceView>, Vec<Spe
     for v in &mut views {
         v.signed_out = credits::access(&v.reader) == Some(credits::Access::Login)
             && !crate::suno::signed_in(&ctx.paths);
+        v.login_pending = v.signed_out && crate::suno::pending_login(&ctx.paths).is_some();
     }
     (views, spends, problems)
 }

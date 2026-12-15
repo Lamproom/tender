@@ -307,6 +307,8 @@ pub struct ServiceView {
     pub reader: String,
     /// The reader needs a sign-in tender doesn't have (`tender credits login <key>`).
     pub signed_out: bool,
+    /// A sign-in is waiting for the owner to approve it in a browser.
+    pub login_pending: bool,
     pub plan: Option<String>,
     pub url: Option<String>,
     /// Credits left, less any spends reported since the reading.
@@ -651,6 +653,7 @@ pub fn view(
         group: c.group(key),
         reader: c.reader(key).to_string(),
         signed_out: false,
+        login_pending: false,
         plan: latest
             .and_then(|r| r.plan.clone())
             .or_else(|| c.plan.clone()),

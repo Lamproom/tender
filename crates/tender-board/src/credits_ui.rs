@@ -111,6 +111,9 @@ pub fn reset_text(v: &ServiceView, now: DateTime<Utc>) -> String {
 }
 
 fn status_text(v: &ServiceView, now: DateTime<Utc>) -> (String, bool) {
+    if v.login_pending {
+        return ("Approve in browser".into(), true);
+    }
     if v.signed_out {
         return ("Not signed in".into(), true);
     }
@@ -196,18 +199,28 @@ fn clickable(w: &gtk::Box, key: &str, on_open: &OnKey) {
     w.add_controller(click);
 }
 
-/// The Log in button for a service tender isn't signed in to.
-fn login_button(key: &str, on_login: &OnKey) -> gtk::Box {
+/// The Log in button for a service tender isn't signed in to. While a sign-in waits, it opens
+/// that sign-in's page again instead.
+fn login_button(v: &ServiceView, on_login: &OnKey) -> gtk::Box {
     let wrap = hbox(0);
     // `.actions` gives it the drawer's button look.
     wrap.add_css_class("actions");
-    let (key, on_login) = (key.to_string(), on_login.clone());
-    let b = action("Log in", move || on_login(&key));
+    let (key, on_login) = (v.key.clone(), on_login.clone());
+    let (text, tip) = if v.login_pending {
+        (
+            "Open sign-in",
+            "Open the sign-in page again: it may be in a browser window on another workspace",
+        )
+    } else {
+        (
+            "Log in",
+            "Sign in on the service's site, once, so tender can read it",
+        )
+    };
+    let b = action(text, move || on_login(&key));
     b.add_css_class("caution");
     b.set_valign(gtk::Align::Center);
-    b.set_tooltip_text(Some(
-        "Sign in on the service's site, once, so tender can read it",
-    ));
+    b.set_tooltip_text(Some(tip));
     wrap.append(&b);
     wrap
 }
@@ -229,7 +242,7 @@ pub fn service_card(
     top.append(&label(&v.name, &["meter-title"]));
     top.append(&pill(v, now));
     if v.signed_out {
-        top.append(&login_button(&v.key, on_login));
+        top.append(&login_button(v, on_login));
     }
     top.append(&spacer());
     if has_dl {
@@ -632,11 +645,26 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     head.append(&action("‹ Overview", move || back()));
     head.append(&spacer());
     if v.signed_out {
-        head.append(&login_button(&v.key, &acts.login));
+        head.append(&login_button(v, &acts.login));
     }
     head.append(&pill(v, now));
     out.push(head.upcast());
-    if v.signed_out {
+    if v.login_pending {
+        out.push(
+            wrapped(
+                &format!(
+                    "Waiting for you to approve tender on {name} in your browser. The page may \
+                     have opened in a browser window on another workspace: Open sign-in brings \
+                     it back. The wait ends after {mins} minutes.",
+                    name = v.name,
+                    mins = tender_core::suno::LOGIN_WAIT_SECS / 60
+                ),
+                &["banner", "caution"],
+                None,
+            )
+            .upcast(),
+        );
+    } else if v.signed_out {
         out.push(
             wrapped(
                 &format!(

@@ -373,12 +373,22 @@ impl Board {
             .get(key)
             .map(|c| c.name(key))
             .unwrap_or_else(|| key.to_string());
+        let args = vec!["credits".to_string(), "login".into(), key.to_string()];
+        if tender_core::suno::pending_login(&self.paths).is_some() {
+            // The CLI opens the waiting sign-in's page again and returns at once.
+            self.notice.flash(
+                &format!("Opened the {name} sign-in page again"),
+                Tone::Info,
+                Tone::Info.lasts(),
+            );
+            run_tender_bg(self.tx.clone(), args, None);
+            return;
+        }
         self.notice.flash(
-            &format!("Approve tender on {name} in your browser"),
+            &format!("Opened {name} in your browser: approve tender there"),
             Tone::Info,
             Tone::Info.lasts(),
         );
-        let args = vec!["credits".to_string(), "login".into(), key.to_string()];
         run_tender_bg(
             self.tx.clone(),
             args,

@@ -1021,6 +1021,14 @@ fn sign_in(rig: &Rig) -> String {
             .unwrap()
     };
     assert!(page.contains("/oauth/authorize/?"), "{page}");
+    // Pressed again while it waits: the same page comes back, and no second sign-in starts.
+    let again = rig.expect(0, &["credits", "login", "suno", "--no-browser"]);
+    assert!(
+        again.contains("Already waiting") && again.contains(&page),
+        "{again}"
+    );
+    let listed: Value = serde_json::from_str(&rig.expect(0, &["credits", "--json"])).unwrap();
+    assert_eq!(listed["services"][0]["login_pending"], json!(true));
     assert_eq!(param("code_challenge_method"), "S256");
     assert_eq!(param("scope"), "profile:read offline_access");
     let back = param("redirect_uri");
@@ -1046,6 +1054,10 @@ fn sign_in(rig: &Rig) -> String {
     let done = child.wait_with_output().unwrap();
     let text = format!("{printed}{rest}{}", String::from_utf8_lossy(&done.stderr));
     assert!(done.status.success(), "{text}");
+    assert!(
+        !rig.path("run/tender/suno-login.json").exists(),
+        "still marked as waiting"
+    );
     text
 }
 

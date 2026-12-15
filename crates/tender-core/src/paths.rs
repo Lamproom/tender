@@ -101,6 +101,12 @@ impl Paths {
         self.state_dir.join("suno-auth.json")
     }
 
+    /// A Suno sign-in waiting for the owner in a browser: its page, so the drawer can say so and
+    /// open the page again.
+    pub fn suno_login_file(&self) -> PathBuf {
+        self.runtime_dir.join("suno-login.json")
+    }
+
     /// Held while the Suno token is refreshed and used, so two reads never spend one refresh.
     pub fn suno_auth_lock(&self) -> PathBuf {
         self.state_dir.join("suno-auth.lock")
