@@ -1,6 +1,22 @@
-# Tender
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-light.svg">
+    <img alt="Tender" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-dark.svg" height="64">
+  </picture>
+</p>
 
-**Fuel gauge for paid generation (Nano Banana, ElevenLabs, Suno, Meshy) and Prepay API dispenser for Wayland.**
+<p align="center">
+  <b>Fuel gauge for paid generation (Nano Banana, ElevenLabs, Suno, Meshy) and Prepay API dispenser for Wayland.</b>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Lamproom/tender/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/tender/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/tender/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tender?color=88c0d0&amp;label=release" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/status-early%20(0.4)-ebcb8b" alt="Early, version 0.4">
+  <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
+</p>
 
 Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local transcripts, wraps paid Gemini API Prepay image calls behind an image-only model allowlist and `broker` (`NANO_BANANA_API_KEY`), records exact per-call spend from API token metadata, tracks the monthly credits of other generation services and when each refills, and puts a Nord lamp + GTK4 layer-shell drawer in Waybar.
 
