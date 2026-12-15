@@ -37,11 +37,6 @@
     color: @ba_bright;
 }
 
-/* Cards are tiles; one that opens a detail view says so on hover. */
-.tile.clickable:hover {
-    border-color: alpha(@ba_accent, 0.35);
-}
-
 .tile.faded {
     border-style: dashed;
     border-color: alpha(@ba_fg, 0.22);
@@ -107,4 +102,35 @@
 button.flat-chip.active {
     background-color: @ba_tile_hover;
     border-color: @ba_accent;
+}
+
+/* A service's name heads its detail view. */
+.detail-title {
+    font-size: 17px;
+    font-weight: bold;
+}
+
+/* Log in leaves the drawer for the browser: a filled button, not a tag. */
+.actions button.caution.filled {
+    background: @ba_caution;
+    border-color: @ba_caution;
+    color: @ba_ink;
+    font-weight: bold;
+}
+
+/* A card's sign-in footer hangs from the card it belongs to. */
+.tile.has-footer {
+    border-bottom-left-radius: 0;
+    border-bottom-right-radius: 0;
+}
+.strip.card-foot {
+    border-top-left-radius: 0;
+    border-top-right-radius: 0;
+    border-top-width: 0;
+    padding: 5px 10px;
+}
+
+/* A card that does nothing on click doesn't light up as if it did. */
+.tile.still:hover {
+    background: @ba_tile;
 }

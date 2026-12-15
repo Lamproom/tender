@@ -821,8 +821,16 @@ impl Board {
                 };
                 self.content.append(&label(&title, &["section"]));
             }
-            self.content
-                .append(&credits_ui::service_card(v, now, &on_open, &on_login));
+            let card = credits_ui::service_card(v, now, &on_open);
+            if v.signed_out {
+                let unit = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                card.add_css_class("has-footer");
+                unit.append(&card);
+                unit.append(&credits_ui::login_strip(v, &on_login, false, true));
+                self.content.append(&unit);
+            } else {
+                self.content.append(&card);
+            }
         }
     }
 
@@ -856,6 +864,11 @@ impl Board {
             }
         });
         let acts = DetailActions {
+            back_label: if self.tab.get() == Tab::Resets {
+                "‹ Resets"
+            } else {
+                "‹ Overview"
+            },
             back,
             read,
             open,

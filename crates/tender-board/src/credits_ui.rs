@@ -110,13 +110,14 @@ pub fn reset_text(v: &ServiceView, now: DateTime<Utc>) -> String {
     }
 }
 
+/// When credits run out at this week's pace, if that comes before the reset.
+fn runs_out_at(v: &ServiceView, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+    let (left, pace) = (v.left? as f64, v.pace_per_day?);
+    (v.projected_at_reset? < 0 && pace > 0.0)
+        .then(|| now + Duration::seconds((left / pace * 86_400.0) as i64))
+}
+
 fn status_text(v: &ServiceView, now: DateTime<Utc>) -> (String, bool) {
-    if v.login_pending {
-        return ("Approve in browser".into(), true);
-    }
-    if v.signed_out {
-        return ("Not signed in".into(), true);
-    }
     let live = v.reader != "manual";
     match v.freshness {
         Freshness::Unknown if live => ("Never read · r reads it".into(), false),
@@ -132,7 +133,13 @@ fn status_text(v: &ServiceView, now: DateTime<Utc>) -> (String, bool) {
             false,
         ),
         _ => match (v.projected_at_reset, v.costs.first(), v.left) {
-            (Some(p), _, _) if p < 0 => ("Runs out before the reset".into(), true),
+            (Some(p), _, _) if p < 0 => (
+                match runs_out_at(v, now) {
+                    Some(t) => format!("Credits out ~{}", t.with_timezone(&Local).format("%b %-d")),
+                    None => "Runs out before the reset".into(),
+                },
+                true,
+            ),
             (Some(_), _, _) => ("On pace to last the cycle".into(), false),
             (None, Some(c), Some(l)) => (
                 format!("≈ {} × {}", thousands(l / c.credits), c.label),
@@ -184,19 +191,45 @@ fn clickable(w: &gtk::Box, key: &str, on_open: &OnKey) {
     w.set_cursor_from_name(Some("pointer"));
     let click = gtk::GestureClick::new();
     let (key, on_open) = (key.to_string(), on_open.clone());
-    click.connect_released(move |g, _, x, y| {
-        // A button on the card (Log in) does its own thing; only the rest opens the detail.
-        let on_button = g
-            .widget()
-            .and_then(|w| w.pick(x, y, gtk::PickFlags::DEFAULT))
-            .is_some_and(|p| {
-                p.is::<gtk::Button>() || p.ancestor(gtk::Button::static_type()).is_some()
-            });
-        if !on_button {
-            on_open(&key);
-        }
-    });
+    click.connect_released(move |_, _, _, _| on_open(&key));
     w.add_controller(click);
+}
+
+/// What tender needs before it can read a service, with the button that does it. `footer`
+/// joins it to the bottom of the service's card.
+pub fn login_strip(v: &ServiceView, on_login: &OnKey, long: bool, footer: bool) -> gtk::Box {
+    let s = hbox(8);
+    s.add_css_class("strip");
+    s.add_css_class("caution");
+    if footer {
+        s.add_css_class("card-foot");
+    }
+    let until = v
+        .login_until
+        .map(|t| t.with_timezone(&Local).format("%H:%M").to_string())
+        .unwrap_or_default();
+    let text = match (v.login_pending, long) {
+        (true, false) => format!("Approve in your browser by {until}"),
+        (true, true) => format!(
+            "Waiting until {until} for you to approve tender on {} in your browser. The page \
+             may be on another workspace: Open sign-in brings it back.",
+            v.name
+        ),
+        (false, false) => format!("Tender can't read {} yet", v.name),
+        (false, true) => format!(
+            "Read balances skips {name} until tender is signed in, so this balance only \
+             changes when someone reports it. Tender can only read, never spend.",
+            name = v.name
+        ),
+    };
+    let l = wrapped(&text, &["small"], None);
+    l.set_hexpand(true);
+    l.set_xalign(0.0);
+    s.append(&l);
+    let b = login_button(v, on_login);
+    b.set_valign(gtk::Align::Center);
+    s.append(&b);
+    s
 }
 
 /// The Log in button for a service tender isn't signed in to. While a sign-in waits, it opens
@@ -208,51 +241,62 @@ fn login_button(v: &ServiceView, on_login: &OnKey) -> gtk::Box {
     let (key, on_login) = (v.key.clone(), on_login.clone());
     let (text, tip) = if v.login_pending {
         (
-            "Open sign-in",
+            "Open sign-in ↗",
             "Open the sign-in page again: it may be in a browser window on another workspace",
         )
     } else {
         (
-            "Log in",
+            "Log in ↗",
             "Sign in on the service's site, once, so tender can read it",
         )
     };
     let b = action(text, move || on_login(&key));
     b.add_css_class("caution");
+    b.add_css_class("filled");
     b.set_valign(gtk::Align::Center);
     b.set_tooltip_text(Some(tip));
     wrap.append(&b);
     wrap
 }
 
-pub fn service_card(
-    v: &ServiceView,
-    now: DateTime<Utc>,
-    on_open: &OnKey,
-    on_login: &OnKey,
-) -> gtk::Box {
+pub fn service_card(v: &ServiceView, now: DateTime<Utc>, on_open: &OnKey) -> gtk::Box {
     let card = vbox(6);
     card.add_css_class("tile");
+    // The card itself does nothing on click: its Details button opens the detail view.
+    card.add_css_class("still");
     if matches!(v.freshness, Freshness::Stale | Freshness::Unknown) {
         card.add_css_class("faded");
     }
     let has_dl = v.dl_limit.is_some() || v.dl_left.is_some();
 
     let top = hbox(6);
-    top.append(&label(&v.name, &["meter-title"]));
+    let name = label(&v.name, &["meter-title"]);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    name.set_tooltip_text(Some(&v.name));
+    top.append(&name);
     top.append(&pill(v, now));
-    if v.signed_out {
-        top.append(&login_button(v, on_login));
-    }
     top.append(&spacer());
     if has_dl {
-        top.append(&label(v.plan.as_deref().unwrap_or(""), &["small", "dim"]));
+        let plan = label(v.plan.as_deref().unwrap_or(""), &["small", "dim"]);
+        plan.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        top.append(&plan);
     } else {
         top.append(&label(
             &amount(v.left, v.limit),
             &["meter-val", tone(v, Empty::Credits)],
         ));
     }
+    let details = gtk::Button::with_label("Details ›");
+    details.add_css_class("flat-chip");
+    details.set_valign(gtk::Align::Center);
+    details.set_focus_on_click(false);
+    details.set_tooltip_text(Some(&format!(
+        "Open {}'s balance chart, resets and costs",
+        v.name
+    )));
+    let (dk, dopen) = (v.key.clone(), on_open.clone());
+    details.connect_clicked(move |_| dopen(&dk));
+    top.append(&details);
     card.append(&top);
 
     if has_dl {
@@ -292,7 +336,6 @@ pub fn service_card(
     for n in notes(v) {
         card.append(&n);
     }
-    clickable(&card, &v.key, on_open);
     card
 }
 
@@ -557,6 +600,7 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
         .max(points.iter().map(|p| p.1).max().unwrap_or(1))
         .max(1) as f64;
     let (left, projected) = (v.left, v.projected_at_reset);
+    let out_at = runs_out_at(v, now);
     let area = gtk::DrawingArea::new();
     area.set_content_height(112);
     area.set_hexpand(true);
@@ -598,14 +642,15 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
         if let (Some(l), Some(p)) = (left, projected) {
             cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.6);
             cr.set_dash(&[4.0, 4.0], 0.0);
+            let stop = out_at.unwrap_or(end);
             cr.move_to(x(now), y(l as f64));
-            cr.line_to(x(end), y(p.max(0) as f64));
+            cr.line_to(x(stop), y(p.max(0) as f64));
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
             let c = if p >= 0 { GO } else { CAUTION };
             cr.set_source_rgb(c.0, c.1, c.2);
             cr.arc(
-                x(end) - 3.0,
+                x(stop) - 3.0,
                 y(p.max(0) as f64),
                 3.0,
                 0.0,
@@ -623,6 +668,7 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
 }
 
 pub struct DetailActions {
+    pub back_label: &'static str,
     pub back: Rc<dyn Fn()>,
     pub read: Rc<dyn Fn(&str)>,
     pub open: Rc<dyn Fn(&str)>,
@@ -642,44 +688,23 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     let head = hbox(8);
     head.add_css_class("actions");
     let back = acts.back.clone();
-    head.append(&action("‹ Overview", move || back()));
-    head.append(&spacer());
-    if v.signed_out {
-        head.append(&login_button(v, &acts.login));
-    }
-    head.append(&pill(v, now));
+    head.append(&action(acts.back_label, move || back()));
     out.push(head.upcast());
-    if v.login_pending {
-        out.push(
-            wrapped(
-                &format!(
-                    "Waiting for you to approve tender on {name} in your browser. The page may \
-                     have opened in a browser window on another workspace: Open sign-in brings \
-                     it back. The wait ends after {mins} minutes.",
-                    name = v.name,
-                    mins = tender_core::suno::LOGIN_WAIT_SECS / 60
-                ),
-                &["banner", "caution"],
-                None,
-            )
-            .upcast(),
-        );
-    } else if v.signed_out {
-        out.push(
-            wrapped(
-                &format!(
-                    "Tender isn't signed in to {name}, so Read balances skips it and this \
-                     balance only changes when someone reports it. Log in once and tender reads \
-                     it with the others. It can only read: it never spends.",
-                    name = v.name
-                ),
-                &["banner", "caution"],
-                None,
-            )
-            .upcast(),
-        );
+    let title = hbox(8);
+    let name = label(&v.name, &["detail-title"]);
+    name.set_ellipsize(gtk::pango::EllipsizeMode::End);
+    title.append(&name);
+    title.append(&pill(v, now));
+    title.append(&spacer());
+    if let Some(p) = &v.plan {
+        let pl = label(p, &["small", "dim"]);
+        pl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        title.append(&pl);
     }
-
+    out.push(title.upcast());
+    if v.signed_out {
+        out.push(login_strip(v, &acts.login, true, false).upcast());
+    }
     let big = vbox(8);
     big.add_css_class("tile");
     let row = hbox(8);
@@ -774,10 +799,17 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
             thousands(p.round() as u64),
             thousands(e as u64)
         ),
-        (Some(p), Some(_)) => format!(
-            "{} a day this week runs out before the reset.",
-            thousands(p.round() as u64)
-        ),
+        (Some(p), Some(_)) => match runs_out_at(v, now) {
+            Some(t) => format!(
+                "{} a day this week: credits run out around {}, before the reset.",
+                thousands(p.round() as u64),
+                t.with_timezone(&Local).format("%b %-d")
+            ),
+            None => format!(
+                "{} a day this week runs out before the reset.",
+                thousands(p.round() as u64)
+            ),
+        },
         _ if v.history.len() < 2 => {
             "Each reading adds a point; the pace shows after half a day of them.".into()
         }
@@ -811,7 +843,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
             None => format!("reported: tender credits set {}", v.key),
             Some(Access::Key(_)) => format!("read from the {} API through broker", v.name),
             Some(Access::Login) if v.signed_out => {
-                "not signed in: Log in above to read it".to_string()
+                format!("from {} once tender is signed in", v.name)
             }
             Some(Access::Login) => format!("read from {} with tender's sign-in", v.name),
         },
