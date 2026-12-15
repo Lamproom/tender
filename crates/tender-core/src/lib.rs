@@ -13,6 +13,7 @@ pub mod models;
 pub mod paths;
 pub mod snapshot;
 pub mod store;
+pub mod suno;
 #[doc(hidden)]
 pub mod testing;
 pub mod waybar;

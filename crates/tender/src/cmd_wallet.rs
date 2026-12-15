@@ -512,9 +512,24 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
     }
     let listed = crate::broker::secrets().unwrap_or_default();
     for v in &credit_views {
-        let reach = match tender_core::credits::key_env(&v.reader) {
-            Some(env) if listed.iter().any(|(n, _)| n == env) => format!("read with {env}"),
-            Some(env) => {
+        use tender_core::credits::Access;
+        let reach = match tender_core::credits::access(&v.reader) {
+            Some(Access::Login) if v.signed_out => {
+                line(
+                    false,
+                    "credits:",
+                    format!(
+                        " {}: not signed in: run `tender credits login {}`",
+                        v.key, v.key
+                    ),
+                );
+                continue;
+            }
+            Some(Access::Login) => "read with tender's sign-in".into(),
+            Some(Access::Key(env)) if listed.iter().any(|(n, _)| n == env) => {
+                format!("read with {env}")
+            }
+            Some(Access::Key(env)) => {
                 line(
                     false,
                     "credits:",

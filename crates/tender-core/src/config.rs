@@ -83,8 +83,9 @@ impl AlertOn {
 pub struct CreditConfig {
     /// Shown in the drawer. Defaults to a name for the known keys, else the key.
     pub name: Option<String>,
-    /// How the balance is read: `elevenlabs` and `meshy` read the API through broker, `manual`
-    /// waits for `tender credits set`. Defaults to the key when it is one of those.
+    /// How the balance is read: `elevenlabs` and `meshy` read the API through broker, `suno`
+    /// through tender's own sign-in (`tender credits login suno`), `manual` waits for
+    /// `tender credits set`. Defaults to the key when it is one of those.
     pub reader: Option<String>,
     /// Drawer section: `audio`, `3d`, `images`, `video`, `text` or anything else.
     pub group: Option<String>,
@@ -129,7 +130,7 @@ impl Default for CreditConfig {
     }
 }
 
-pub const READERS: [&str; 3] = ["elevenlabs", "meshy", "manual"];
+pub const READERS: [&str; 4] = ["elevenlabs", "meshy", "suno", "manual"];
 
 impl CreditConfig {
     pub fn reader(&self, key: &str) -> &str {
@@ -434,7 +435,7 @@ mod tests {
         assert!(e.is_utc());
         assert_eq!(e.reset_hm(), (0, 49));
         assert_eq!(e.costs[0].credits, 11);
-        assert_eq!(cfg.credits["suno"].reader("suno"), "manual");
+        assert_eq!(cfg.credits["suno"].reader("suno"), "suno");
         assert_eq!(cfg.credits["suno"].alert_on, AlertOn::Downloads);
         assert_eq!(e.alert_on, AlertOn::Both);
         assert_eq!(cfg.notify_mode, NotifyMode::Empty);

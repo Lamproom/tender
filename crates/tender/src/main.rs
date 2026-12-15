@@ -43,11 +43,14 @@ Usage:
   tender status [--json]          Print Antigravity 5h bucket and Prepay wallet status
   tender credits [--json]         Show monthly credit services ([credits.*] in config.toml)
   tender credits read [<service>...] [--if-granted] [--quiet]
-                                  Read balances from the APIs through broker (asks for a grant;
-                                  --if-granted only uses one that is already live)
+                                  Read balances from the APIs (keys through broker, which asks
+                                  for a grant; --if-granted only uses one that is already live)
+  tender credits login <service> [--no-browser]
+                                  Sign in once in a browser so tender can read it (Suno)
+  tender credits logout <service> Forget that sign-in
   tender credits set <service> --left N [--limit N] [--dl-left N] [--dl-limit N]
                      [--next-reset <RFC 3339>] [--plan <name>]
-                                  Record a balance someone checked (Suno: after account-usage)
+                                  Record a balance someone checked (manual readers)
   tender credits spend <service> <credits> [--downloads N] [--what <text>] [--tag <label>]
                                   Record credits spent, so the balance drops before the next read
   tender credits open <service>   Open the service's usage page (`url` in its config)

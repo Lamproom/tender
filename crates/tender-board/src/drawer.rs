@@ -18,7 +18,7 @@ use std::time::Duration;
 use tender_core::Ctx;
 use tender_core::antigravity::TranscriptScanner;
 use tender_core::config::{Config, NotifyMode};
-use tender_core::credits::outages;
+use tender_core::credits::{Access, access, outages};
 use tender_core::lamp::{
     Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, fuel, outage_line,
 };
@@ -121,27 +121,44 @@ fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>, ok_note: Option<String>) {
     });
 }
 
-/// The services a balance read skips, and how their balance gets in.
-fn skipped_note(cfg: &Config) -> Option<String> {
-    let manual: Vec<(&String, String)> = cfg
-        .credits
-        .iter()
-        .filter(|(k, c)| c.reader(k) == "manual")
-        .map(|(k, c)| (k, c.name(k)))
-        .collect();
+/// The services a balance read skips, and how their balance gets in. `signed_out` names the
+/// services whose sign-in tender doesn't have.
+fn skipped_note(cfg: &Config, signed_out: &[String]) -> Option<String> {
+    let names = |pick: &dyn Fn(&str, &str) -> bool| -> Vec<(String, String)> {
+        cfg.credits
+            .iter()
+            .filter(|(k, c)| pick(k, c.reader(k)))
+            .map(|(k, c)| (k.clone(), c.name(k)))
+            .collect()
+    };
+    let join = |v: &[(String, String)]| {
+        v.iter()
+            .map(|(_, n)| n.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let manual = names(&|_, r| r == "manual");
+    let out = names(&|k, _| signed_out.iter().any(|s| s == k));
+    let mut parts = Vec::new();
     match manual.as_slice() {
-        [] => None,
-        [(key, name)] => Some(format!(
+        [] => {}
+        [(key, name)] => parts.push(format!(
             "{name} isn't read from an API: record it with tender credits set {key}"
         )),
-        many => Some(format!(
+        many => parts.push(format!(
             "{} aren't read from an API: record them with tender credits set <service>",
-            many.iter()
-                .map(|(_, n)| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            join(many)
         )),
     }
+    match out.as_slice() {
+        [] => {}
+        [(_, name)] => parts.push(format!("{name} isn't signed in: open its card to log in")),
+        many => parts.push(format!(
+            "{} aren't signed in: open their cards to log in",
+            join(many)
+        )),
+    }
+    (!parts.is_empty()).then(|| parts.join(". "))
 }
 
 impl Board {
@@ -332,7 +349,41 @@ impl Board {
             return;
         }
         let args = vec!["credits".to_string(), "read".into()];
-        run_tender_bg(self.tx.clone(), args, skipped_note(&self.cfg.borrow()));
+        let cfg = self.cfg.borrow();
+        let signed_in = tender_core::suno::signed_in(&self.paths);
+        let signed_out: Vec<String> = cfg
+            .credits
+            .iter()
+            .filter(|(k, c)| access(c.reader(k)) == Some(Access::Login) && !signed_in)
+            .map(|(k, _)| k.clone())
+            .collect();
+        run_tender_bg(self.tx.clone(), args, skipped_note(&cfg, &signed_out));
+    }
+
+    /// Sign in to a service in the browser. The CLI waits there for the owner to approve it,
+    /// then reads the balance, which refreshes the drawer.
+    fn login(self: &Rc<Self>, key: &str) {
+        if self.shooting.get() {
+            return;
+        }
+        let name = self
+            .cfg
+            .borrow()
+            .credits
+            .get(key)
+            .map(|c| c.name(key))
+            .unwrap_or_else(|| key.to_string());
+        self.notice.flash(
+            &format!("Approve tender on {name} in your browser"),
+            Tone::Info,
+            Tone::Info.lasts(),
+        );
+        let args = vec!["credits".to_string(), "login".into(), key.to_string()];
+        run_tender_bg(
+            self.tx.clone(),
+            args,
+            Some(format!("Signed in to {name}: tender reads it from now on")),
+        );
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
@@ -782,7 +833,19 @@ impl Board {
                 d.send_cli(["credits".to_string(), "open".into(), key.to_string()]);
             }
         });
-        for widget in credits_ui::detail(v, now, &DetailActions { back, read, open }) {
+        let w = Rc::downgrade(self);
+        let login: Rc<dyn Fn(&str)> = Rc::new(move |key: &str| {
+            if let Some(d) = w.upgrade() {
+                d.login(key);
+            }
+        });
+        let acts = DetailActions {
+            back,
+            read,
+            open,
+            login,
+        };
+        for widget in credits_ui::detail(v, now, &acts) {
             self.content.append(&widget);
         }
     }
@@ -1012,18 +1075,32 @@ mod tests {
     fn a_balance_read_names_the_services_it_skips() {
         let mut cfg = Config::default();
         cfg.credits.clear();
-        assert_eq!(skipped_note(&cfg), None);
+        assert_eq!(skipped_note(&cfg, &[]), None);
         cfg.credits
             .insert("elevenlabs".into(), CreditConfig::default());
-        assert_eq!(skipped_note(&cfg), None);
+        assert_eq!(skipped_note(&cfg, &[]), None);
         cfg.credits.insert("suno".into(), CreditConfig::default());
+        assert_eq!(skipped_note(&cfg, &[]), None, "Suno is read once signed in");
         assert_eq!(
-            skipped_note(&cfg).as_deref(),
-            Some("Suno isn't read from an API: record it with tender credits set suno")
+            skipped_note(&cfg, &["suno".into()]).as_deref(),
+            Some("Suno isn't signed in: open its card to log in")
         );
         cfg.credits.insert("udio".into(), CreditConfig::default());
-        let note = skipped_note(&cfg).unwrap();
-        assert!(note.starts_with("Suno, Udio aren't read"), "{note}");
+        assert_eq!(
+            skipped_note(&cfg, &[]).as_deref(),
+            Some("Udio isn't read from an API: record it with tender credits set udio")
+        );
+        let manual = CreditConfig {
+            reader: Some("manual".into()),
+            ..CreditConfig::default()
+        };
+        cfg.credits.insert("tripo".into(), manual);
+        let note = skipped_note(&cfg, &["suno".into()]).unwrap();
+        assert!(note.starts_with("Tripo, Udio aren't read"), "{note}");
+        assert!(
+            note.ends_with("Suno isn't signed in: open its card to log in"),
+            "{note}"
+        );
     }
 
     #[test]

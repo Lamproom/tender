@@ -8,7 +8,8 @@ use gtk::prelude::*;
 use std::rc::Rc;
 use tender_core::antigravity::AntigravityStatus;
 use tender_core::credits::{
-    Empty, Freshness, ResetSource, ServiceView, Spend, format_wait, format_when, thousands,
+    Access, Empty, Freshness, ResetSource, ServiceView, Spend, access, format_wait, format_when,
+    thousands,
 };
 
 /// The shared palette, for what cairo draws.
@@ -110,6 +111,9 @@ pub fn reset_text(v: &ServiceView, now: DateTime<Utc>) -> String {
 }
 
 fn status_text(v: &ServiceView, now: DateTime<Utc>) -> (String, bool) {
+    if v.signed_out {
+        return ("Not signed in".into(), true);
+    }
     let live = v.reader != "manual";
     match v.freshness {
         Freshness::Unknown if live => ("Never read · r reads it".into(), false),
@@ -574,6 +578,7 @@ pub struct DetailActions {
     pub back: Rc<dyn Fn()>,
     pub read: Rc<dyn Fn(&str)>,
     pub open: Rc<dyn Fn(&str)>,
+    pub login: Rc<dyn Fn(&str)>,
 }
 
 /// A button for an `.actions` row.
@@ -591,8 +596,32 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     let back = acts.back.clone();
     head.append(&action("‹ Overview", move || back()));
     head.append(&spacer());
+    if v.signed_out {
+        let (login, key) = (acts.login.clone(), v.key.clone());
+        let b = action("Log in", move || login(&key));
+        b.add_css_class("caution");
+        b.set_tooltip_text(Some(
+            "Sign in on the service's site, once, so tender can read it",
+        ));
+        head.append(&b);
+    }
     head.append(&pill(v, now));
     out.push(head.upcast());
+    if v.signed_out {
+        out.push(
+            wrapped(
+                &format!(
+                    "Tender isn't signed in to {name}, so Read balances skips it and this \
+                     balance only changes when someone reports it. Log in once and tender reads \
+                     it with the others. It can only read: it never spends.",
+                    name = v.name
+                ),
+                &["banner", "caution"],
+                None,
+            )
+            .upcast(),
+        );
+    }
 
     let big = vbox(8);
     big.add_css_class("tile");
@@ -721,10 +750,13 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     ));
     rows.push((
         "Balance".into(),
-        if v.reader == "manual" {
-            format!("reported: tender credits set {}", v.key)
-        } else {
-            format!("read from the {} API through broker", v.name)
+        match access(&v.reader) {
+            None => format!("reported: tender credits set {}", v.key),
+            Some(Access::Key(_)) => format!("read from the {} API through broker", v.name),
+            Some(Access::Login) if v.signed_out => {
+                "not signed in: Log in above to read it".to_string()
+            }
+            Some(Access::Login) => format!("read from {} with tender's sign-in", v.name),
         },
     ));
     if v.spent_since_read > 0 {
@@ -768,7 +800,7 @@ pub fn detail(v: &ServiceView, now: DateTime<Utc>, acts: &DetailActions) -> Vec<
     let buttons = hbox(6);
     buttons.add_css_class("actions");
     buttons.set_homogeneous(true);
-    if v.reader != "manual" {
+    if access(&v.reader).is_some() && !v.signed_out {
         let (read, key) = (acts.read.clone(), v.key.clone());
         buttons.append(&action("Read now", move || read(&key)));
     }

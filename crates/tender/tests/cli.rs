@@ -18,6 +18,7 @@ struct Req {
     method: String,
     path: String,
     has_key: bool,
+    auth: Option<String>,
     body: String,
 }
 
@@ -36,7 +37,7 @@ fn read_request(s: &TcpStream) -> Option<Req> {
     r.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
     let (method, path) = (parts.next()?.to_string(), parts.next()?.to_string());
-    let (mut len, mut has_key) = (0usize, false);
+    let (mut len, mut has_key, mut auth) = (0usize, false, None);
     loop {
         let mut h = String::new();
         r.read_line(&mut h).ok()?;
@@ -48,6 +49,7 @@ fn read_request(s: &TcpStream) -> Option<Req> {
         match k.to_ascii_lowercase().as_str() {
             "content-length" => len = v.trim().parse().ok()?,
             "x-goog-api-key" => has_key = v.trim() == KEY,
+            "authorization" => auth = Some(v.trim().to_string()),
             _ => {}
         }
     }
@@ -57,6 +59,7 @@ fn read_request(s: &TcpStream) -> Option<Req> {
         method,
         path,
         has_key,
+        auth,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
 }
@@ -185,6 +188,7 @@ impl Rig {
             .env("TENDER_RUNTIME_DIR", self.path("run/tender"))
             .env("TENDER_ANTIGRAVITY_BRAIN_DIR", self.path("brain"))
             .env("TENDER_API_ROOT", &self.api)
+            .env("TENDER_SUNO_ROOT", &self.api)
             .stdin(Stdio::null());
         if self.key {
             c.env("NANO_BANANA_API_KEY", KEY);
@@ -889,4 +893,237 @@ fn many_processes_can_record_and_top_up_at_once() {
     }
     assert!(close(rig.spent(), 3.0));
     assert_eq!(rig.state()["deposit_usd"], json!(130.0));
+}
+
+/// `%XX` escapes back to text, for reading the sign-in page's query in a test.
+fn unescape(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).unwrap()
+}
+
+/// A fake Suno: sign-in under `/oauth`, the balance at `/v0/account/usage`. Each token answer
+/// hands out generation `n`; only the newest access token reads.
+struct FakeSuno {
+    fake: Fake,
+    generation: Arc<Mutex<u32>>,
+    renew: Arc<Mutex<bool>>,
+}
+
+impl FakeSuno {
+    fn start() -> Self {
+        let generation = Arc::new(Mutex::new(0u32));
+        let renew = Arc::new(Mutex::new(true));
+        let (g, r) = (generation.clone(), renew.clone());
+        let fake = Fake::start(move |req| {
+            let path = req.path.split('?').next().unwrap_or_default();
+            match (req.method.as_str(), path) {
+                ("POST", "/oauth/register/") => {
+                    assert!(req.body.contains("\"token_endpoint_auth_method\":\"none\""));
+                    assert!(!req.body.contains("credits:spend"), "asks to spend");
+                    Some((201, json!({"client_id": "dcr-test"}).to_string(), vec![]))
+                }
+                ("POST", "/oauth/token/") => {
+                    let refreshing = req.body.contains("grant_type=refresh_token");
+                    if refreshing && !*r.lock().unwrap() {
+                        let body = json!({"error": "invalid_grant"}).to_string();
+                        return Some((400, body, vec![]));
+                    }
+                    let mut n = g.lock().unwrap();
+                    if refreshing {
+                        assert!(req.body.contains(&format!("refresh_token=ref-{}", *n)));
+                    } else {
+                        assert!(req.body.contains("code=the-code"), "{}", req.body);
+                        assert!(req.body.contains("code_verifier="), "{}", req.body);
+                    }
+                    *n += 1;
+                    ok(json!({
+                        "access_token": format!("acc-{n}"), "refresh_token": format!("ref-{n}"),
+                        "expires_in": 3600, "token_type": "Bearer"
+                    }))
+                }
+                ("GET", "/v0/account/usage") => {
+                    let current = format!("Bearer acc-{}", *g.lock().unwrap());
+                    if req.auth.as_deref() != Some(current.as_str()) {
+                        return Some((401, json!({"error": "expired"}).to_string(), vec![]));
+                    }
+                    ok(json!({
+                        "credits_remaining": 8860, "download_credits_remaining": 10,
+                        "monthly_limit": 10000, "monthly_usage": 1140,
+                        "plan": {"name": "Premier Plan", "period": "year"},
+                        "renews_on": "2027-11-13T14:40:52Z"
+                    }))
+                }
+                _ => status(404, "no such page"),
+            }
+        });
+        Self {
+            fake,
+            generation,
+            renew,
+        }
+    }
+
+    fn token_calls(&self) -> usize {
+        self.fake
+            .requests()
+            .iter()
+            .filter(|r| r.path == "/oauth/token/")
+            .count()
+    }
+}
+
+fn suno_rig(suno: &FakeSuno) -> Rig {
+    let rig = Rig::new(&suno.fake);
+    std::fs::create_dir_all(rig.path("config")).unwrap();
+    std::fs::write(
+        rig.path("config/config.toml"),
+        "[credits.suno]\ndownloads = 60\nreset_day = 13\nalert_on = \"downloads\"\n",
+    )
+    .unwrap();
+    rig
+}
+
+/// Run `tender credits login suno` and play the browser: open the page it prints and come back
+/// to its loopback address the way Suno would.
+fn sign_in(rig: &Rig) -> String {
+    let mut child = rig.spawn(&["credits", "login", "suno", "--no-browser"]);
+    let mut out = BufReader::new(child.stdout.take().unwrap());
+    let mut page = String::new();
+    let mut printed = String::new();
+    while page.is_empty() {
+        let mut line = String::new();
+        assert!(
+            out.read_line(&mut line).unwrap() > 0,
+            "no page printed: {printed}"
+        );
+        printed.push_str(&line);
+        if let Some(url) = line.trim().strip_prefix("http") {
+            page = format!("http{url}");
+        }
+    }
+    let query = page.split_once('?').unwrap().1;
+    let param = |k: &str| {
+        query
+            .split('&')
+            .find_map(|p| p.strip_prefix(&format!("{k}=")))
+            .map(unescape)
+            .unwrap()
+    };
+    assert!(page.contains("/oauth/authorize/?"), "{page}");
+    assert_eq!(param("code_challenge_method"), "S256");
+    assert_eq!(param("scope"), "profile:read offline_access");
+    let back = param("redirect_uri");
+    let addr = back
+        .strip_prefix("http://")
+        .and_then(|r| r.split('/').next())
+        .unwrap();
+    // A stray request (a favicon) must not end the wait.
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(s, "GET /favicon.ico HTTP/1.1\r\nHost: {addr}\r\n\r\n").unwrap();
+    let mut s = TcpStream::connect(addr).unwrap();
+    write!(
+        s,
+        "GET /callback?code=the-code&state={} HTTP/1.1\r\nHost: {addr}\r\n\r\n",
+        param("state")
+    )
+    .unwrap();
+    let mut answer = String::new();
+    s.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    let mut rest = String::new();
+    out.read_to_string(&mut rest).unwrap();
+    let done = child.wait_with_output().unwrap();
+    let text = format!("{printed}{rest}{}", String::from_utf8_lossy(&done.stderr));
+    assert!(done.status.success(), "{text}");
+    text
+}
+
+#[test]
+fn suno_signs_in_once_then_reads_and_renews_on_its_own() {
+    let suno = FakeSuno::start();
+    let rig = suno_rig(&suno);
+    let mut seen = String::new();
+
+    // Before signing in: a read of everything skips Suno and says why; naming it fails.
+    let text = rig.expect(0, &["credits", "read"]);
+    assert!(
+        text.contains("not signed in (tender credits login suno)"),
+        "{text}"
+    );
+    let text = rig.expect(1, &["credits", "read", "suno"]);
+    assert!(text.contains("run `tender credits login suno`"), "{text}");
+    let text = rig.expect(0, &["credits"]);
+    assert!(text.contains("not signed in"), "{text}");
+    seen.push_str(&text);
+
+    let text = sign_in(&rig);
+    assert!(text.contains("Signed in to Suno"), "{text}");
+    assert!(text.contains("8,860 / 10,000 · dl 10/60"), "{text}");
+    seen.push_str(&text);
+    let auth = rig.path("state/suno-auth.json");
+    let mode = std::fs::metadata(&auth).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "the sign-in is readable by others");
+    let text = rig.expect(0, &["credits"]);
+    assert!(!text.contains("not signed in"), "{text}");
+    seen.push_str(&text);
+
+    // A read of everything now includes Suno, with no broker in sight.
+    let before = suno.token_calls();
+    seen.push_str(&rig.expect(0, &["credits", "read"]));
+    assert_eq!(suno.token_calls(), before, "a fresh token was renewed");
+
+    // Suno dropped the token early: renew once and read.
+    *suno.generation.lock().unwrap() += 5;
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
+    v["refresh_token"] = json!(format!("ref-{}", *suno.generation.lock().unwrap()));
+    std::fs::write(&auth, v.to_string()).unwrap();
+    seen.push_str(&rig.expect(0, &["credits", "read", "suno"]));
+    assert_eq!(suno.token_calls(), before + 1);
+
+    // About to run out: renewed before the read, and the new refresh token is kept.
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
+    v["expires_at"] = json!(chrono::Utc::now() + chrono::Duration::seconds(30));
+    std::fs::write(&auth, v.to_string()).unwrap();
+    seen.push_str(&rig.expect(0, &["credits", "read", "suno", "--quiet"]));
+    assert_eq!(suno.token_calls(), before + 2);
+    let v: Value = serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
+    let n = *suno.generation.lock().unwrap();
+    assert_eq!(v["refresh_token"], json!(format!("ref-{n}")));
+
+    // The bar's quiet read reads Suno too, with no grant to ask for.
+    seen.push_str(&rig.expect(0, &["credits", "read", "--if-granted", "--quiet"]));
+
+    // Suno refuses to renew: tender forgets the sign-in and says how to get it back.
+    *suno.renew.lock().unwrap() = false;
+    let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&auth).unwrap()).unwrap();
+    v["expires_at"] = json!(chrono::Utc::now() - chrono::Duration::seconds(5));
+    std::fs::write(&auth, v.to_string()).unwrap();
+    let text = rig.expect(1, &["credits", "read", "suno"]);
+    assert!(
+        text.contains("log in again (tender credits login suno)"),
+        "{text}"
+    );
+    assert!(!auth.exists());
+    seen.push_str(&text);
+    let text = rig.expect(0, &["credits"]);
+    assert!(
+        text.contains("8,860") && text.contains("not signed in"),
+        "{text}"
+    );
+
+    assert!(!seen.contains("acc-") && !seen.contains("ref-"), "{seen}");
+    seen.push_str(&rig.expect(0, &["credits", "logout", "suno"]));
+    let text = rig.expect(2, &["credits", "login", "elevenlabs"]);
+    assert!(text.contains("no [credits.elevenlabs]"), "{text}");
 }

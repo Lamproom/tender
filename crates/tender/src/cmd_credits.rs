@@ -7,10 +7,11 @@ use std::process::{Command, Stdio};
 use tender_core::Ctx;
 use tender_core::config::CreditConfig;
 use tender_core::credits::{
-    CreditsState, Reading, ServiceView, Source, Spend, append_spend, format_when, key_env,
+    Access, CreditsState, Reading, ServiceView, Source, Spend, access, append_spend, format_when,
     read_live, thousands,
 };
 use tender_core::snapshot::load_credits;
+use tender_core::suno;
 
 use crate::args::{Spec, usage};
 use crate::broker;
@@ -27,8 +28,10 @@ pub fn run(rest: &[String]) -> Result<i32> {
         "set" => set(args),
         "spend" => spend(args),
         "open" => open(args),
+        "login" => login(args),
+        "logout" => logout(args),
         other => Err(usage(format!(
-            "unknown `tender credits {other}` (list, read, set, spend, open)"
+            "unknown `tender credits {other}` (list, read, set, spend, open, login, logout)"
         ))),
     }
 }
@@ -134,25 +137,27 @@ fn read(rest: &[String]) -> Result<i32> {
     .parse(rest)?;
     let ctx = Ctx::from_env()?;
     let quiet = a.flag("--quiet");
-    let targets: Vec<(String, &'static str)> = if a.positional.is_empty() {
-        ctx.cfg
-            .credits
-            .iter()
-            .filter_map(|(k, c)| key_env(c.reader(k)).map(|e| (k.clone(), e)))
-            .collect()
-    } else {
+    let if_granted = a.flag("--if-granted");
+    let named = !a.positional.is_empty();
+    let targets: Vec<(String, Access)> = if named {
         a.positional
             .iter()
             .map(|k| {
                 let c = service(&ctx, k)?;
-                let env = key_env(c.reader(k)).ok_or_else(|| {
+                let how = access(c.reader(k)).ok_or_else(|| {
                     usage(format!(
                         "{k} is reported, not read: run `tender credits set {k} --left N` after checking it"
                     ))
                 })?;
-                Ok((k.clone(), env))
+                Ok((k.clone(), how))
             })
             .collect::<Result<_>>()?
+    } else {
+        ctx.cfg
+            .credits
+            .iter()
+            .filter_map(|(k, c)| access(c.reader(k)).map(|h| (k.clone(), h)))
+            .collect()
     };
     if targets.is_empty() {
         if !quiet {
@@ -161,18 +166,43 @@ fn read(rest: &[String]) -> Result<i32> {
         return Ok(0);
     }
 
-    let has = |env: &str| std::env::var(env).is_ok_and(|v| !v.trim().is_empty());
-    let missing: Vec<&str> = targets
+    let mut failed = 0;
+    // Sign-in readers need no broker grant, so they are read here even with --if-granted.
+    for (key, _) in targets.iter().filter(|(_, h)| *h == Access::Login) {
+        if !suno::signed_in(&ctx.paths) {
+            if named && !if_granted {
+                note!("{key}: not signed in: run `tender credits login {key}`");
+                failed += 1;
+            } else if !if_granted && !quiet {
+                note!("{key}: skipped, not signed in (tender credits login {key})");
+            }
+            continue;
+        }
+        let now = Utc::now();
+        match suno::Endpoints::from_env().and_then(|ep| suno::read(&ctx.paths, &ep, now)) {
+            Ok(reading) => record(&ctx, key, reading, quiet, now)?,
+            Err(e) => {
+                note!("{key}: {e:#}");
+                failed += 1;
+            }
+        }
+    }
+
+    let keyed: Vec<(String, &'static str)> = targets
         .iter()
-        .map(|(_, e)| *e)
-        .filter(|e| !has(e))
+        .filter_map(|(k, h)| match h {
+            Access::Key(env) => Some((k.clone(), *env)),
+            Access::Login => None,
+        })
         .collect();
+    let has = |env: &str| std::env::var(env).is_ok_and(|v| !v.trim().is_empty());
+    let missing: Vec<&str> = keyed.iter().map(|(_, e)| *e).filter(|e| !has(e)).collect();
     if !missing.is_empty() && !broker::is_wrapped() {
         let mut keys: Vec<&str> = missing.clone();
         keys.sort_unstable();
         keys.dedup();
-        let mut chosen: Vec<String> = targets.iter().map(|(k, _)| k.clone()).collect();
-        if a.flag("--if-granted") {
+        let mut chosen: Vec<String> = keyed.iter().map(|(k, _)| k.clone()).collect();
+        if if_granted {
             // Never ask: read only what a grant that is already live allows.
             let live: Vec<String> = broker::secrets()?
                 .into_iter()
@@ -180,37 +210,36 @@ fn read(rest: &[String]) -> Result<i32> {
                 .map(|(n, _)| n)
                 .collect();
             chosen.retain(|k| {
-                targets
+                keyed
                     .iter()
                     .find(|(t, _)| t == k)
                     .is_some_and(|(_, e)| has(e) || live.iter().any(|n| n == e))
             });
             keys.retain(|e| live.iter().any(|n| n == e));
-            if chosen.is_empty() {
-                return Ok(0);
+        }
+        if chosen.is_empty() {
+            return Ok(i32::from(failed > 0));
+        }
+        if !keys.is_empty() {
+            let mut args = vec!["credits".to_string(), "read".to_string()];
+            args.extend(chosen);
+            if quiet {
+                args.push("--quiet".into());
             }
-        }
-        let mut args = vec!["credits".to_string(), "read".to_string()];
-        args.extend(chosen);
-        if quiet {
-            args.push("--quiet".into());
-        }
-        if keys.is_empty() {
-            // Everything chosen already has its key here.
-        } else {
-            return broker::exec_with_keys(
+            let code = broker::run_with_keys(
                 &keys,
                 &args,
                 "tender: read credit balances (read-only, spends nothing)",
-                !a.flag("--if-granted"),
-            );
+                !if_granted,
+            )?;
+            return Ok(if failed > 0 { code.max(1) } else { code });
         }
+        // Everything chosen already has its key here.
     }
 
-    let mut failed = 0;
-    for (key, env) in &targets {
+    for (key, env) in &keyed {
         if !has(env) {
-            if !a.flag("--if-granted") {
+            if !if_granted {
                 note!("{key}: {env} is not available");
                 failed += 1;
             }
@@ -219,13 +248,7 @@ fn read(rest: &[String]) -> Result<i32> {
         let c = service(&ctx, key)?;
         let now = Utc::now();
         match read_live(c.reader(key), now) {
-            Ok(reading) => {
-                let (_, refill) =
-                    CreditsState::update(&ctx.paths.credits_file(), |s| s.record(key, reading))?;
-                if !quiet {
-                    print_reading(&ctx, key, refill.is_some(), now);
-                }
-            }
+            Ok(reading) => record(&ctx, key, reading, quiet, now)?,
             Err(e) => {
                 note!("{key}: {e:#}");
                 failed += 1;
@@ -233,6 +256,86 @@ fn read(rest: &[String]) -> Result<i32> {
         }
     }
     Ok(i32::from(failed > 0))
+}
+
+fn record(ctx: &Ctx, key: &str, reading: Reading, quiet: bool, now: DateTime<Utc>) -> Result<()> {
+    let (_, refill) = CreditsState::update(&ctx.paths.credits_file(), |s| s.record(key, reading))?;
+    if !quiet {
+        print_reading(ctx, key, refill.is_some(), now);
+    }
+    Ok(())
+}
+
+/// The service behind `tender credits login|logout <key>`: only sign-in readers have one.
+fn login_service(ctx: &Ctx, key: &str, cmd: &str) -> Result<()> {
+    let c = service(ctx, key)?;
+    if access(c.reader(key)) != Some(Access::Login) {
+        return Err(usage(format!(
+            "{key} has no sign-in (reader `{}`): only Suno is read through `tender credits {cmd}`",
+            c.reader(key)
+        )));
+    }
+    Ok(())
+}
+
+fn login(rest: &[String]) -> Result<i32> {
+    let a = Spec {
+        cmd: "credits login",
+        values: &[],
+        repeatable: &[],
+        flags: &["--no-browser"],
+        max_positional: 1,
+    }
+    .parse(rest)?;
+    let ctx = Ctx::from_env()?;
+    let key = a
+        .positional
+        .first()
+        .ok_or_else(|| usage("usage: tender credits login <service> [--no-browser]"))?;
+    login_service(&ctx, key, "login")?;
+    let ep = suno::Endpoints::from_env()?;
+    let pending = suno::Login::start(&ep)?;
+    say!("Approve tender on Suno to let it read your balance (read-only, it can't spend).");
+    say!("If no browser opens, visit:\n  {}", pending.url);
+    if !a.flag("--no-browser")
+        && let Err(e) = open_url(&pending.url)
+    {
+        note!("{e:#}");
+    }
+    pending.finish(&ctx.paths, &ep, std::time::Duration::from_secs(300))?;
+    say!("Signed in to Suno.");
+    let now = Utc::now();
+    match suno::read(&ctx.paths, &ep, now) {
+        Ok(reading) => record(&ctx, key, reading, false, now)?,
+        Err(e) => {
+            note!("signed in, but reading the balance failed: {e:#}");
+            return Ok(1);
+        }
+    }
+    Ok(0)
+}
+
+fn logout(rest: &[String]) -> Result<i32> {
+    let a = Spec {
+        cmd: "credits logout",
+        values: &[],
+        repeatable: &[],
+        flags: &[],
+        max_positional: 1,
+    }
+    .parse(rest)?;
+    let ctx = Ctx::from_env()?;
+    let key = a
+        .positional
+        .first()
+        .ok_or_else(|| usage("usage: tender credits logout <service>"))?;
+    login_service(&ctx, key, "logout")?;
+    if suno::logout(&ctx.paths, &suno::Endpoints::from_env()?)? {
+        say!("Signed out of Suno. Its readings stay in the history.");
+    } else {
+        say!("Not signed in to Suno.");
+    }
+    Ok(0)
 }
 
 fn set(rest: &[String]) -> Result<i32> {
@@ -344,6 +447,12 @@ fn open(rest: &[String]) -> Result<i32> {
     if !url.starts_with("https://") {
         bail!("[credits.{key}] url must start with https://");
     }
+    open_url(&url)?;
+    say!("opened {url}");
+    Ok(0)
+}
+
+fn open_url(url: &str) -> Result<()> {
     let opener = if cfg!(target_os = "macos") {
         "open"
     } else if cfg!(target_os = "windows") {
@@ -352,14 +461,13 @@ fn open(rest: &[String]) -> Result<i32> {
         "xdg-open"
     };
     Command::new(opener)
-        .arg(&url)
+        .arg(url)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .with_context(|| format!("opening {url}"))?;
-    say!("opened {url}");
-    Ok(0)
+    Ok(())
 }
 
 /// Lines for `tender status`.

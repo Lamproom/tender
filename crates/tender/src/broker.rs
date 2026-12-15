@@ -71,9 +71,9 @@ pub fn secrets() -> Result<Vec<(String, bool)>> {
         .collect())
 }
 
-/// Become `broker exec <keys> -- tender <args>`. With `request`, broker asks for missing grants
-/// in a desktop window; without it, a key with no live grant makes broker fail.
-pub fn exec_with_keys(keys: &[&str], args: &[String], reason: &str, request: bool) -> Result<i32> {
+/// Run `broker exec <keys> -- tender <args>` and wait for it. With `request`, broker asks for
+/// missing grants in a desktop window; without it, a key with no live grant makes broker fail.
+pub fn run_with_keys(keys: &[&str], args: &[String], reason: &str, request: bool) -> Result<i32> {
     if is_wrapped() {
         bail!("{} missing even inside broker exec", keys.join(", "));
     }
@@ -83,20 +83,13 @@ pub fn exec_with_keys(keys: &[&str], args: &[String], reason: &str, request: boo
     if request {
         cmd.args(["--request", "--reason", reason]);
     }
-    cmd.args(keys)
+    let status = cmd
+        .args(keys)
         .arg("--")
         .arg(exe)
         .args(args)
-        .env("TENDER_BROKER_WRAPPED", "1");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        let err = cmd.exec();
-        Err(err).context("running `broker exec`")
-    }
-    #[cfg(not(unix))]
-    {
-        let status = cmd.status().context("running `broker exec`")?;
-        Ok(status.code().unwrap_or(1))
-    }
+        .env("TENDER_BROKER_WRAPPED", "1")
+        .status()
+        .context("running `broker exec`")?;
+    Ok(status.code().unwrap_or(1))
 }

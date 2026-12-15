@@ -1175,6 +1175,8 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "image",
+ "percent-encoding",
+ "ring",
  "serde",
  "serde_json",
  "toml",

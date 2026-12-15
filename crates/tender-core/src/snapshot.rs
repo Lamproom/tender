@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use crate::Ctx;
 use crate::antigravity::{AntigravityStatus, TranscriptScanner};
 use crate::batch::job::count_batches;
-use crate::credits::{CreditsState, ServiceView, Spend, load_spends, views};
+use crate::credits::{self, CreditsState, ServiceView, Spend, load_spends, views};
 use crate::ledger::{Activity, Ledger, State, WalletSummary, live_markers, summarize_wallet};
 use crate::paths::Paths;
 
@@ -40,7 +40,12 @@ pub fn load_credits(ctx: &Ctx, now: DateTime<Utc>) -> (Vec<ServiceView>, Vec<Spe
     if bad > 0 {
         problems.push(format!("credits-ledger.jsonl has {bad} unreadable line(s)"));
     }
-    (views(&ctx.cfg, &state, &spends, now), spends, problems)
+    let mut views = views(&ctx.cfg, &state, &spends, now);
+    for v in &mut views {
+        v.signed_out = credits::access(&v.reader) == Some(credits::Access::Login)
+            && !crate::suno::signed_in(&ctx.paths);
+    }
+    (views, spends, problems)
 }
 
 pub fn activity(paths: &Paths, now: DateTime<Utc>) -> Activity {

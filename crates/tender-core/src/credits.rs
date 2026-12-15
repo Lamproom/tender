@@ -305,6 +305,8 @@ pub struct ServiceView {
     pub name: String,
     pub group: String,
     pub reader: String,
+    /// The reader needs a sign-in tender doesn't have (`tender credits login <key>`).
+    pub signed_out: bool,
     pub plan: Option<String>,
     pub url: Option<String>,
     /// Credits left, less any spends reported since the reading.
@@ -425,7 +427,12 @@ impl ServiceView {
             (Freshness::Unknown, _) => " · never read".to_string(),
             _ => String::new(),
         };
-        format!("{}: {amount}{dl}{reset}{fresh}", self.name)
+        let login = if self.signed_out {
+            format!(" · not signed in (tender credits login {})", self.key)
+        } else {
+            String::new()
+        };
+        format!("{}: {amount}{dl}{reset}{fresh}{login}", self.name)
     }
 }
 
@@ -643,6 +650,7 @@ pub fn view(
         name: c.name(key),
         group: c.group(key),
         reader: c.reader(key).to_string(),
+        signed_out: false,
         plan: latest
             .and_then(|r| r.plan.clone())
             .or_else(|| c.plan.clone()),
@@ -732,6 +740,23 @@ pub fn outages(views: &[ServiceView], cfg: &Config, now: DateTime<Utc>) -> Vec<O
 }
 
 // ---- Reading the APIs ----------------------------------------------------------------------
+
+/// How a reader gets at a service's balance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    /// An API key from broker, in this environment variable.
+    Key(&'static str),
+    /// Tender's own sign-in (`tender credits login <key>`), no broker grant needed.
+    Login,
+}
+
+/// `None` for a reader that waits for `tender credits set`.
+pub fn access(reader: &str) -> Option<Access> {
+    match reader {
+        "suno" => Some(Access::Login),
+        r => key_env(r).map(Access::Key),
+    }
+}
 
 /// The broker secret a live reader needs.
 pub fn key_env(reader: &str) -> Option<&'static str> {

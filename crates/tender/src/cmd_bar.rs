@@ -81,8 +81,9 @@ pub fn bar(rest: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Reads credit balances now and then, only through a broker grant that is already live (an
-/// agent or person just used that service). It never asks for one: no window ever pops up.
+/// Reads credit balances now and then: signed-in services (Suno) every time, keyed ones only
+/// through a broker grant that is already live (an agent or person just used that service). It
+/// never asks for one: no window ever pops up.
 #[derive(Default)]
 struct CreditReader {
     last: Option<Instant>,
@@ -104,7 +105,7 @@ impl CreditReader {
         let readable = cfg
             .credits
             .iter()
-            .any(|(k, c)| tender_core::credits::key_env(c.reader(k)).is_some());
+            .any(|(k, c)| tender_core::credits::access(c.reader(k)).is_some());
         if every.is_zero() || !readable || self.last.is_some_and(|t| t.elapsed() < every) {
             return;
         }

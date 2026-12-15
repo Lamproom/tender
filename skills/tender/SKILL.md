@@ -62,7 +62,7 @@ Each output needs its own path ending in .png, .webp or .jpg, and an existing fi
 
 `tender credits` shows each service's balance, when it refills and how it is spending. Keep it current when you touch one of these services, so Nate's lamp is right:
 
-- **Suno:** after `account-usage`, record it: `tender credits set suno --left <credits_remaining> --limit <monthly_limit> --dl-left <download_credits_remaining> --dl-limit 60 --plan "<plan name>"`. After a generation or download you did not re-check, `tender credits spend suno 10 --what "2 takes, v6-wild" --tag <project>` (`--downloads 1` for a download, with `0` credits).
+- **Suno:** tender reads it itself through its own sign-in, with no broker grant: after a generation or download, run `tender credits read suno`. If it says `not signed in`, ask Nate to press Log in on the Suno card in the drawer (or run `tender credits login suno`, which needs him to approve it in his browser); until then, record `account-usage` with `tender credits set suno --left <credits_remaining> --limit <monthly_limit> --dl-left <download_credits_remaining> --dl-limit 60 --plan "<plan name>"`. Never run `tender credits logout`.
 - **ElevenLabs and Meshy:** after spending, run `tender credits read elevenlabs` (or `meshy`) in the same hour; the broker grant you just used is still live, so it asks nothing. Without a fresh grant, `tender credits spend <name> <credits> --what ... --tag ...` instead.
 - Never edit `[credits.*]` in Nate's config to match what you saw. When tender prints a suggestion (`set reset_day = 11`), pass it on to Nate.
 

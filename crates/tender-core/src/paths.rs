@@ -96,6 +96,16 @@ impl Paths {
         self.state_dir.join("credits-ledger.jsonl")
     }
 
+    /// Tender's own Suno sign-in (`tender credits login suno`), readable by its owner only.
+    pub fn suno_auth_file(&self) -> PathBuf {
+        self.state_dir.join("suno-auth.json")
+    }
+
+    /// Held while the Suno token is refreshed and used, so two reads never spend one refresh.
+    pub fn suno_auth_lock(&self) -> PathBuf {
+        self.state_dir.join("suno-auth.lock")
+    }
+
     pub fn batches_dir(&self) -> PathBuf {
         self.state_dir.join("batches")
     }

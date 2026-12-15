@@ -10,7 +10,7 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 - **Ultra-first & image-only API wrapper (`tender gen`, `tender batch`):** Refuses paid API calls while Antigravity's Ultra 5h bucket still has included headroom (unless `--allow-paid` is passed), restricts models to `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`, and reads only `NANO_BANANA_API_KEY` via `broker exec --request`. `tender batch` submits async Gemini Batch API jobs at 50% off standard pricing on `gemini-nano-banana-2.1` and `gemini-3.1-flash-lite-image`.
 - **Exact Prepay ledger:** Computes dollar cost from `usage` / `usageMetadata` and logs it before the image is decoded or written, so a paid call always shows up. Every purchase is checked against the deposit together with calls in flight and batches not collected yet, and tender stops at the local cap, the kill-switch or `HTTP 402`.
 - **Paid images are not thrown away:** An image that can't be written goes to `~/.local/state/tender/recovered/`, an existing file is kept unless you pass `--overwrite`, and a batch stays collectable until every image in it is saved. A submit whose answer got lost is recorded, and `tender batch recover` finds the batch instead of buying it again.
-- **Monthly credits (`tender credits`):** Each `[credits.<name>]` table in `config.toml` is a subscription that refills on a day of the month. ElevenLabs and Meshy balances are read from their APIs through `broker` (`ELEVENLABS_API_KEY`, `MESHY_API_KEY`); others, like Suno, are reported with `tender credits set` by whoever just checked. Tender keeps every reading, spots refills (the balance rose), assumes the allowance is back once a reset passes unread, closes a cycle early when credits come back ahead of `reset_day`, flags a refill that is overdue, and suggests a new `reset_day` after two refills on another day. It never edits the config.
+- **Monthly credits (`tender credits`):** Each `[credits.<name>]` table in `config.toml` is a subscription that refills on a day of the month. ElevenLabs and Meshy balances are read from their APIs through `broker` (`ELEVENLABS_API_KEY`, `MESHY_API_KEY`). Suno has no API keys, so tender signs in to it once in your browser (Log in on its card in the drawer, or `tender credits login suno`) and reads it with the others from then on. Any other service is reported with `tender credits set` by whoever just checked. Tender keeps every reading, spots refills (the balance rose), assumes the allowance is back once a reset passes unread, closes a cycle early when credits come back ahead of `reset_day`, flags a refill that is overdue, and suggests a new `reset_day` after two refills on another day. It never edits the config.
 - **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
 - **Waybar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, or with `notify_mode = "full"` `credits-ready` while one has something left and `credits-spent` once all are, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
 
@@ -33,7 +33,9 @@ tender batch discard <id> [--force]          # Stop tracking a batch
 tender credits [--json]                      # Monthly credit services and their resets
 tender credits read [<name>...]              # Read balances from the APIs (asks broker once)
   [--if-granted] [--quiet]                   #   --if-granted: only with a grant already live
-tender credits set <name> --left N           # Record a balance someone checked (Suno)
+tender credits login suno [--no-browser]     # Sign in once so tender can read Suno
+tender credits logout suno                   # Forget that sign-in
+tender credits set <name> --left N           # Record a balance someone checked
   [--limit N] [--dl-left N] [--dl-limit N] [--next-reset <RFC 3339>] [--plan <name>]
 tender credits spend <name> <credits>        # Record credits spent before the next reading
   [--downloads N] [--what <text>] [--tag <label>]
@@ -66,7 +68,7 @@ empty_below = 25              # at or below this counts as empty
 url = "https://elevenlabs.io/app/subscription"
 costs = [{ label = "one-shot", credits = 11 }, { label = "30 s bed", credits = 330 }]
 
-[credits.suno]                # no reader: reported with `tender credits set suno`
+[credits.suno]                # reader "suno": read with tender's own sign-in
 allowance = 10000
 downloads = 60
 reset_day = 13
@@ -77,7 +79,11 @@ allowance = 3000
 reset_day = 12
 ```
 
-Where a reset time comes from, in order: the service's API (ElevenLabs reports its next reset), `reset_day`, and, when there is no `reset_day`, the day of the last refill tender saw. `tender bar` never asks broker for a grant: every `credit_read_every_mins` it runs `tender credits read --if-granted`, which reads only the services whose key already has a live grant (someone just used that service), so no window ever pops up. `r` in the drawer, its Read buttons and `tender credits read` ask once for every key they need.
+Where a reset time comes from, in order: the service's API (ElevenLabs reports its next reset), `reset_day`, and, when there is no `reset_day`, the day of the last refill tender saw. `tender bar` never asks broker for a grant: every `credit_read_every_mins` it runs `tender credits read --if-granted`, which reads Suno (when signed in) and only the services whose key already has a live grant (someone just used that service), so no window ever pops up. `r` in the drawer, its Read buttons and `tender credits read` ask once for every key they need.
+
+### Suno sign-in
+
+Suno hands out no API keys; its API takes an OAuth sign-in instead. Until tender has one, Suno's card says "Not signed in", and its detail view explains why and shows a Log in button. Log in (or `tender credits login suno`) registers tender with Suno, opens Suno's approval page in your browser and waits up to five minutes for you to approve it. Tender asks only for `profile:read` and `offline_access`: it can read the balance and keep reading it, but never spend credits or touch your library. The token lives in `~/.local/state/tender/suno-auth.json`, readable only by you, and tender renews it as it goes (it isn't kept in broker because every renewal replaces it). If Suno stops accepting it, tender deletes it and the card asks you to log in again. `tender credits logout suno` revokes and deletes it. To keep reporting Suno by hand instead, set `reader = "manual"`.
 
 ## Lamp modes
 
