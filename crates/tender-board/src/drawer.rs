@@ -89,7 +89,9 @@ fn tender_exe() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("tender"))
 }
 
-fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>) {
+/// Run the CLI off the main thread. `ok_note` is flashed when the command succeeds, for what
+/// the command does without saying so.
+fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>, ok_note: Option<String>) {
     std::thread::spawn(move || {
         let res = std::process::Command::new(tender_exe())
             .args(&args)
@@ -98,6 +100,9 @@ fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>) {
         match res {
             Ok(out) if out.status.success() => {
                 let _ = tx.send_blocking(Msg::Refresh);
+                if let Some(note) = ok_note {
+                    let _ = tx.send_blocking(Msg::Notice(note, false));
+                }
             }
             Ok(out) => {
                 let err = String::from_utf8_lossy(&out.stderr);
@@ -114,6 +119,29 @@ fn run_tender_bg(tx: Sender<Msg>, args: Vec<String>) {
             }
         }
     });
+}
+
+/// The services a balance read skips, and how their balance gets in.
+fn skipped_note(cfg: &Config) -> Option<String> {
+    let manual: Vec<(&String, String)> = cfg
+        .credits
+        .iter()
+        .filter(|(k, c)| c.reader(k) == "manual")
+        .map(|(k, c)| (k, c.name(k)))
+        .collect();
+    match manual.as_slice() {
+        [] => None,
+        [(key, name)] => Some(format!(
+            "{name} isn't read from an API: record it with tender credits set {key}"
+        )),
+        many => Some(format!(
+            "{} aren't read from an API: record them with tender credits set <service>",
+            many.iter()
+                .map(|(_, n)| n.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )),
+    }
 }
 
 impl Board {
@@ -218,7 +246,7 @@ impl Board {
                 (|d: &Rc<Self>| d.send_cli(["topup", "25"])) as fn(&Rc<Self>),
             ),
             ("Billing", |d| d.send_cli(["open-billing"])),
-            ("Read balances", |d| d.send_cli(["credits", "read"])),
+            ("Read balances", |d| d.read_balances()),
         ] {
             self.add_action(&gtk::Button::with_label(text), act);
         }
@@ -278,7 +306,7 @@ impl Board {
             gdk::Key::b => self.send_cli(["open-billing"]),
             gdk::Key::r => match self.detail.borrow().clone() {
                 Some(key) => self.send_cli(["credits".to_string(), "read".into(), key]),
-                None => self.send_cli(["credits", "read"]),
+                None => self.read_balances(),
             },
             _ => return glib::Propagation::Proceed,
         }
@@ -294,7 +322,17 @@ impl Board {
             return;
         }
         let vec: Vec<String> = args.into_iter().map(Into::into).collect();
-        run_tender_bg(self.tx.clone(), vec);
+        run_tender_bg(self.tx.clone(), vec, None);
+    }
+
+    /// Read every balance an API reports, then say which services it left alone: Suno has no
+    /// key tender can use, so its balance only changes through `tender credits set`.
+    fn read_balances(self: &Rc<Self>) {
+        if self.shooting.get() {
+            return;
+        }
+        let args = vec!["credits".to_string(), "read".into()];
+        run_tender_bg(self.tx.clone(), args, skipped_note(&self.cfg.borrow()));
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
@@ -968,6 +1006,25 @@ fn prepay_row(e: &LedgerEntry) -> gtk::Box {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tender_core::config::CreditConfig;
+
+    #[test]
+    fn a_balance_read_names_the_services_it_skips() {
+        let mut cfg = Config::default();
+        cfg.credits.clear();
+        assert_eq!(skipped_note(&cfg), None);
+        cfg.credits
+            .insert("elevenlabs".into(), CreditConfig::default());
+        assert_eq!(skipped_note(&cfg), None);
+        cfg.credits.insert("suno".into(), CreditConfig::default());
+        assert_eq!(
+            skipped_note(&cfg).as_deref(),
+            Some("Suno isn't read from an API: record it with tender credits set suno")
+        );
+        cfg.credits.insert("udio".into(), CreditConfig::default());
+        let note = skipped_note(&cfg).unwrap();
+        assert!(note.starts_with("Suno, Udio aren't read"), "{note}");
+    }
 
     #[test]
     fn the_stylesheet_uses_only_palette_tokens() {
