@@ -103,10 +103,10 @@ LOCKED = replace(ACTIVE, chip="API LOCKED", locked=True)
 # The hero locks before anything is bought: the lamp stays on reset.
 HELD = replace(COOLDOWN, chip="API LOCKED", locked=True)
 # The ledger's twelve newest rows (drawer.rs LEDGER_ROWS), as dot-files'
-# tour shows it while the quota is on reset and nothing has been bought
-# today: yesterday's afternoon on reset (a batch of tiles at half price,
-# portraits).
-LEDGER = replace(COOLDOWN, tab="Ledger", ledger=(
+# tour shows it just after Lock API, with the quota on reset and nothing
+# bought today: yesterday's afternoon on reset (a batch of tiles at half
+# price, portraits).
+LEDGER = replace(HELD, tab="Ledger", ledger=(
     *(("YESTERDAY", f"17:{52 - 3 * i:02d}", "harbor-tiles", 0.0204) for i in range(7)),
     ("YESTERDAY", "16:58", "npc-portraits", 0.0810),
     *(("YESTERDAY", f"16:{41 - 6 * i:02d}", "npc-portraits", CALL) for i in range(4)),
