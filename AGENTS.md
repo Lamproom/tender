@@ -39,3 +39,17 @@ Bump `version` in `Cargo.toml`, write `docs/releases/<version>.md`, push, then p
 - Commits are conventional, atomic, with no `Co-Authored-By` trailer.
 - Never use em dashes or en dashes anywhere in prose, docs, or comments.
 - Enable the pre-push hook once per clone: `git config core.hooksPath .githooks`. It is a verbatim copy of bar-anchor's `tools/pre-push`: change it there and copy it over.
+
+## The installed copy
+
+This desk runs the released package, `lamproom-tender-bin` from
+[Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds), in `/usr/bin`. After a
+release is published:
+
+```sh
+gh workflow run update.yml -R Lamproom/pkgbuilds   # or wait up to two hours
+paru -Sy --pkgbuilds && paru -S lamproom-tender-bin
+```
+
+Never copy a build into `~/.local/bin`: a shell would find that one and the
+bar the other. Test a build from `target/`, isolated as above.

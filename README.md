@@ -143,6 +143,13 @@ Its keys are the ones every drawer shares: `1`-`3`, Tab and Shift+Tab switch tab
 
 ## Install
 
+**On Arch**, add [Lamproom/pkgbuilds](https://github.com/Lamproom/pkgbuilds#install) to your paru config once, then:
+
+```sh
+paru -Sy --pkgbuilds && paru -S lamproom-tender-bin
+tender doctor
+```
+
 Linux binaries for x86_64 and aarch64 are on the [releases page](https://github.com/Lamproom/tender/releases). Both need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself:
 
 ```sh
