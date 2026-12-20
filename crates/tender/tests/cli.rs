@@ -1139,3 +1139,166 @@ fn suno_signs_in_once_then_reads_and_renews_on_its_own() {
     let text = rig.expect(2, &["credits", "login", "elevenlabs"]);
     assert!(text.contains("no [credits.elevenlabs]"), "{text}");
 }
+
+fn write_transcript_window(
+    brain: &std::path::Path,
+    session: &str,
+    start: chrono::DateTime<chrono::Utc>,
+    count: usize,
+    reset_at: Option<chrono::DateTime<chrono::Utc>>,
+) {
+    let logs = brain.join(session).join(".system_generated/logs");
+    std::fs::create_dir_all(&logs).unwrap();
+    let mut lines = String::new();
+    for i in 0..count {
+        let ts = (start + chrono::Duration::seconds(i as i64 * 5)).to_rfc3339();
+        lines.push_str(&format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{ts}\",\"tool_calls\":[{{\"name\":\"generate_image\"}}]}}\n\
+             {{\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"Generated image is saved\"}}\n"
+        ));
+    }
+    if let Some(r) = reset_at {
+        let ts = (start + chrono::Duration::seconds(count as i64 * 5)).to_rfc3339();
+        let r_str = r.to_rfc3339();
+        lines.push_str(&format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{ts}\",\"tool_calls\":[{{\"name\":\"generate_image\"}}]}}\n\
+             {{\"type\":\"GENERIC\",\"status\":\"ERROR\",\"error\":\"429 Too Many Requests, reason QUOTA_EXHAUSTED, \\\"model\\\":\\\"gemini-3.1-flash-image\\\", \\\"quotaResetTimeStamp\\\":\\\"{r_str}\\\"\"}}\n"
+        ));
+    }
+    std::fs::write(logs.join("transcript.jsonl"), lines).unwrap();
+}
+
+#[test]
+fn learns_cap_from_complete_429_and_keeps_guard_closed_above_estimate() {
+    let fake = Fake::start(|_| ok(image_reply()));
+    let rig = Rig::new(&fake);
+    let brain = rig.path("brain");
+    let now = chrono::Utc::now();
+
+    // First complete 429 window (already ended): learns 125.
+    let s1 = now - chrono::Duration::hours(15);
+    write_transcript_window(&brain, "s1", s1, 125, Some(s1 + chrono::Duration::hours(5)));
+    let st1: Value = serde_json::from_str(&rig.expect(0, &["status", "--json"])).unwrap();
+    assert_eq!(st1["antigravity"]["estimated_cap"], json!(125));
+    assert_eq!(st1["antigravity"]["cap_source"], json!("learned"));
+    assert_eq!(st1["antigravity"]["cap_confirmed"], json!(true));
+    assert_eq!(rig.state()["antigravity_learned"]["cap"], json!(125));
+
+    // Newer complete 429 window (already ended): acclimates downward to 102.
+    let s2 = now - chrono::Duration::hours(8);
+    write_transcript_window(&brain, "s2", s2, 102, Some(s2 + chrono::Duration::hours(5)));
+    let st2: Value = serde_json::from_str(&rig.expect(0, &["status", "--json"])).unwrap();
+    assert_eq!(st2["antigravity"]["estimated_cap"], json!(102));
+    assert_eq!(st2["antigravity"]["cap_confirmed"], json!(true));
+    assert_eq!(rig.state()["antigravity_learned"]["cap"], json!(102));
+
+    // Active window exceeding the learned cap with no 429 yet: guard MUST remain closed.
+    let s3 = now - chrono::Duration::hours(2);
+    write_transcript_window(&brain, "s3", s3, 115, None);
+    let err = rig.expect(5, &["gen", "-p", "blocked", "-o", "b.png"]);
+    assert!(err.contains("has not hit a 429 reset yet"), "{err}");
+    let st3: Value = serde_json::from_str(&rig.expect(0, &["status", "--json"])).unwrap();
+    assert_eq!(st3["antigravity"]["used"], json!(115));
+    assert_eq!(st3["antigravity"]["estimated_cap"], json!(115));
+    assert_eq!(st3["antigravity"]["cap_confirmed"], json!(false));
+    assert_eq!(st3["antigravity"]["exceeded_estimate"], json!(true));
+}
+
+#[test]
+fn cloud_credit_cli_and_monthly_sync_extend_budget_before_prepay() {
+    use chrono::Datelike;
+
+    let fake = Fake::start(|_| ok(image_reply()));
+    let rig = Rig::new(&fake);
+    rig.expect(0, &["deposit", "0.05"]);
+
+    for bad in [
+        &["cloud-credit", "bogus"][..],
+        &["cloud-credit", "add", "0"],
+        &["cloud-credit", "add", "5", "--months", "121"],
+        &["cloud-credit", "clear", "extra"],
+    ] {
+        rig.expect(2, bad);
+    }
+
+    rig.expect(
+        0,
+        &[
+            "cloud-credit",
+            "add",
+            "1.00",
+            "--months",
+            "6",
+            "--note",
+            "promo",
+        ],
+    );
+    let listed: Value =
+        serde_json::from_str(&rig.expect(0, &["cloud-credit", "list", "--json"])).unwrap();
+    assert!(close(listed["remaining_usd"].as_f64().unwrap(), 1.0));
+    assert_eq!(listed["grants"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["grants"][0]["source"], json!("manual"));
+    assert_eq!(listed["grants"][0]["note"], json!("promo"));
+
+    // Spend goes through Cloud credit first; Prepay remains untouched.
+    rig.expect(0, &rig.gen_args("c1.png"));
+    let st: Value = serde_json::from_str(&rig.expect(0, &["status", "--json"])).unwrap();
+    let cc_spent = st["wallet"]["cloud_credit_spent_usd"].as_f64().unwrap();
+    assert!(cc_spent > 0.0, "{st}");
+    assert!(close(
+        st["wallet"]["prepay_spent_usd"].as_f64().unwrap(),
+        0.0
+    ));
+    assert!(close(
+        st["wallet"]["prepay_remaining_usd"].as_f64().unwrap(),
+        0.05
+    ));
+
+    // `set` changes active remaining balance without shifting historical spend to Prepay.
+    rig.expect(0, &["cloud-credit", "set", "0.50", "--note", "synced"]);
+    let st2: Value = serde_json::from_str(&rig.expect(0, &["status", "--json"])).unwrap();
+    assert!(close(
+        st2["wallet"]["cloud_credit_remaining_usd"]
+            .as_f64()
+            .unwrap(),
+        0.50
+    ));
+    assert!(close(
+        st2["wallet"]["prepay_spent_usd"].as_f64().unwrap(),
+        0.0
+    ));
+
+    rig.expect(0, &["cloud-credit", "clear"]);
+    let cleared: Value = serde_json::from_str(&rig.expect(0, &["cloud-credit", "--json"])).unwrap();
+    assert!(close(cleared["remaining_usd"].as_f64().unwrap(), 0.0));
+    assert!(cleared["grants"].as_array().unwrap().is_empty());
+
+    // Scheduled monthly [cloud_credit] grant with `since` drops once and never duplicates.
+    let today = chrono::Utc::now().date_naive();
+    let cfg_dir = rig.path("config");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = {}\nreset_time = \"00:00\"\nreset_tz = \"utc\"\nsince = \"{}\"\n",
+            today.day(),
+            today.format("%Y-%m-%d"),
+        ),
+    )
+    .unwrap();
+    // Reset synced marker to test first sync with `since`.
+    let state_path = rig.path("state/state.json");
+    let mut sv: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    sv.as_object_mut()
+        .unwrap()
+        .remove("cloud_credit_synced_through");
+    std::fs::write(&state_path, sv.to_string()).unwrap();
+
+    let m1: Value =
+        serde_json::from_str(&rig.expect(0, &["cloud-credit", "list", "--json"])).unwrap();
+    assert!(close(m1["remaining_usd"].as_f64().unwrap(), 40.0));
+    let m2: Value =
+        serde_json::from_str(&rig.expect(0, &["cloud-credit", "list", "--json"])).unwrap();
+    assert!(close(m2["remaining_usd"].as_f64().unwrap(), 40.0));
+}

@@ -5,9 +5,9 @@ use anyhow::Result;
 use chrono::Utc;
 
 use crate::Ctx;
-use crate::antigravity::{AntigravityStatus, TranscriptScanner};
+use crate::antigravity::{AntigravityStatus, TranscriptScanner, scan_and_sync};
 use crate::error::{Kind, coded};
-use crate::ledger::{ActiveGuard, State};
+use crate::ledger::{ActiveGuard, State, sync_cloud_credits};
 use crate::snapshot::{activity, load_wallet};
 
 /// What is about to be bought.
@@ -21,24 +21,29 @@ pub struct Purchase {
 }
 
 pub fn scan_antigravity_now(ctx: &Ctx) -> AntigravityStatus {
-    let cfg = &ctx.cfg;
-    TranscriptScanner::default().scan(
-        &ctx.paths.brain_dirs(&cfg.antigravity_brain_dirs),
+    let mut state = State::load(&ctx.paths.state_file(), &ctx.cfg).unwrap_or_default();
+    scan_and_sync(
+        ctx,
+        &mut TranscriptScanner::default(),
+        &mut state,
         Utc::now(),
-        cfg.antigravity_window_hours,
-        cfg.antigravity_estimated_cap,
     )
 }
 
 pub fn check_ultra_guard(agy: &AntigravityStatus, allow_paid: bool) -> Result<()> {
-    if !allow_paid && !agy.on_cooldown && agy.remaining > 0 {
-        return Err(coded(
-            Kind::Refused,
+    if !allow_paid && !agy.on_cooldown {
+        let msg = if agy.remaining > 0 {
             format!(
                 "Antigravity Ultra 5h quota still has ~{} / ~{} included generations available (not on cooldown). Use Antigravity's built-in image-generator subagent first until 429 reset, or pass --allow-paid to spend Gemini API Prepay intentionally (for example, from Claude Code).",
                 agy.remaining, agy.estimated_cap
-            ),
-        ));
+            )
+        } else {
+            format!(
+                "Antigravity Ultra 5h quota has not hit a 429 reset yet ({} used; estimated cap ~{}). Use Antigravity's built-in image-generator subagent first until 429 reset, or pass --allow-paid to spend Gemini API Prepay intentionally (for example, from Claude Code).",
+                agy.used, agy.estimated_cap
+            )
+        };
+        return Err(coded(Kind::Refused, msg));
     }
     Ok(())
 }
@@ -79,8 +84,17 @@ fn check_wallet(ctx: &Ctx, buy: &Purchase) -> Result<()> {
             act.batches_unreadable
         ));
     }
-    let committed = wallet.spent_usd + act.reserved_usd;
-    if committed + buy.est_usd > state.deposit_usd {
+    if act.reserved_usd + buy.est_usd > wallet.remaining_usd + 1e-9 {
+        if wallet.cloud_credit_remaining_usd > 0.0 {
+            return refuse(format!(
+                "this would pass the local Gemini API budget: ${:.2} left (${:.2} Cloud credit + ${:.2} Prepay), with ${:.2} reserved and ~${:.2} for this. Stop and ask the owner to top up.",
+                wallet.remaining_usd,
+                wallet.cloud_credit_remaining_usd,
+                wallet.prepay_remaining_usd,
+                act.reserved_usd,
+                buy.est_usd
+            ));
+        }
         return refuse(format!(
             "this would pass the local Prepay deposit cap: ${:.2} spent + ${:.2} reserved by calls and batches in progress + ~${:.2} for this, of ${:.2}. Stop and ask the owner to top up.",
             wallet.spent_usd, act.reserved_usd, buy.est_usd, state.deposit_usd
@@ -89,8 +103,15 @@ fn check_wallet(ctx: &Ctx, buy: &Purchase) -> Result<()> {
     Ok(())
 }
 
+fn sync_credits_before_check(ctx: &Ctx) {
+    if let Ok(mut state) = State::load(&ctx.paths.state_file(), &ctx.cfg) {
+        let _ = sync_cloud_credits(ctx, &mut state, Utc::now());
+    }
+}
+
 /// Every check, without buying. Used for `--dry-run` and before asking broker for the key.
 pub fn check(ctx: &Ctx, buy: &Purchase) -> Result<()> {
+    sync_credits_before_check(ctx);
     check_wallet(ctx, buy)?;
     if !buy.allow_paid {
         check_ultra_guard(&scan_antigravity_now(ctx), false)?;
@@ -104,6 +125,7 @@ pub fn reserve(ctx: &Ctx, buy: &Purchase) -> Result<ActiveGuard> {
     if !buy.allow_paid {
         check_ultra_guard(&scan_antigravity_now(ctx), false)?;
     }
+    sync_credits_before_check(ctx);
     let _lock = State::lock(&ctx.paths.state_file())?;
     check_wallet(ctx, buy)?;
     ActiveGuard::acquire(&ctx.paths.active_dir(), buy.est_usd)
@@ -242,5 +264,45 @@ mod tests {
         };
         assert!(refused(&c, &b));
         assert!(!refused(&c, &buy(0.04)));
+
+        // Reaching estimated cap without a real 429 still refuses without --allow-paid.
+        let mut agy = AntigravityStatus {
+            used: 120,
+            estimated_cap: 120,
+            cap_source: crate::config::CapSource::Default,
+            cap_confirmed: false,
+            exceeded_estimate: true,
+            remaining: 0,
+            window_start: Some(Utc::now()),
+            reset_at: Some(Utc::now() + chrono::Duration::hours(4)),
+            on_cooldown: false,
+            cooldown_model: None,
+            last_429_at: None,
+            scanned_files: 1,
+        };
+        assert!(check_ultra_guard(&agy, false).is_err());
+        assert!(check_ultra_guard(&agy, true).is_ok());
+        agy.on_cooldown = true;
+        assert!(check_ultra_guard(&agy, false).is_ok());
+    }
+
+    #[test]
+    fn cloud_credit_extends_budget_past_deposit() {
+        let dir = TempDir::new("guard-cloud");
+        let c = ctx(&dir);
+        let now = Utc::now();
+        set(&c, |s| {
+            s.deposit_usd = 1.0;
+            s.cloud_credits.push(crate::ledger::CreditGrant {
+                amount_usd: 2.0,
+                granted_at: now - chrono::Duration::hours(1),
+                expires_at: None,
+                source: "manual".into(),
+                note: None,
+            });
+        });
+        // Total budget is $3.00 ($2.00 Cloud credit + $1.00 Prepay).
+        assert!(!refused(&c, &buy(2.5)));
+        assert!(refused(&c, &buy(3.01)));
     }
 }

@@ -26,9 +26,9 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 
 ## Features
 
-- **Antigravity 5h fuel watch:** Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` (and `~/.gemini/antigravity/brain`) with an mtime-cached parser to estimate remaining capacity and capture exact `quotaResetTimeStamp` values on `429 QUOTA_EXHAUSTED`.
-- **Ultra-first & image-only API wrapper (`tender gen`, `tender batch`):** Refuses paid API calls while Antigravity's Ultra 5h bucket still has included headroom (unless `--allow-paid` is passed), restricts models to `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`, and reads only `NANO_BANANA_API_KEY` via `broker exec --request`. `tender batch` submits async Gemini Batch API jobs at 50% off standard pricing on `gemini-nano-banana-2.1` and `gemini-3.1-flash-lite-image`.
-- **Exact Prepay ledger:** Computes dollar cost from `usage` / `usageMetadata` and logs it before the image is decoded or written, so a paid call always shows up. Every purchase is checked against the deposit together with calls in flight and batches not collected yet, and tender stops at the local cap, the kill-switch or `HTTP 402`.
+- **Antigravity 5h fuel watch:** Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` (and `~/.gemini/antigravity/brain`) with an mtime-cached parser to estimate remaining capacity, learn the real 5-hour cap from complete `429 QUOTA_EXHAUSTED` windows (persisted in `state.json`), and capture exact `quotaResetTimeStamp` values on cooldown.
+- **Ultra-first & image-only API wrapper (`tender gen`, `tender batch`):** Refuses paid API calls until Antigravity hits an actual `429` cooldown (unless `--allow-paid` is passed), restricts models to `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`, and reads only `NANO_BANANA_API_KEY` via `broker exec --request`. `tender batch` submits async Gemini Batch API jobs at 50% off standard pricing on `gemini-nano-banana-2.1` and `gemini-3.1-flash-lite-image`.
+- **Exact Prepay & Cloud credit ledger:** Computes dollar cost from `usage` / `usageMetadata` and logs it before the image is decoded or written, so a paid call always shows up. Tracks scheduled `[cloud_credit]` monthly grants and manual `tender cloud-credit` grants in FEFO order (earliest expiry first), burning Cloud credit before Prepay cash while keeping Prepay protected. Every purchase is checked against remaining Cloud credit plus deposit together with calls in flight and batches not collected yet, and tender stops at the local cap, the kill-switch or `HTTP 402`.
 - **Paid images are not thrown away:** An image that can't be written goes to `~/.local/state/tender/recovered/`, an existing file is kept unless you pass `--overwrite`, and a batch stays collectable until every image in it is saved. A submit whose answer got lost is recorded, and `tender batch recover` finds the batch instead of buying it again.
 - **Monthly credits (`tender credits`):** Each `[credits.<name>]` table in `config.toml` is a subscription that refills on a day of the month. ElevenLabs and Meshy balances are read from their APIs through `broker` (`ELEVENLABS_API_KEY`, `MESHY_API_KEY`). Suno has no API keys, so tender signs in to it once in your browser (Log in on its card in the drawer, or `tender credits login suno`) and reads it with the others from then on. Any other service is reported with `tender credits set` by whoever just checked. Tender keeps every reading, spots refills (the balance rose), assumes the allowance is back once a reset passes unread, closes a cycle early when credits come back ahead of `reset_day`, flags a refill that is overdue, and suggests a new `reset_day` after two refills on another day. It never edits the config.
 - **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
@@ -63,6 +63,10 @@ tender credits open <name>                   # Open the service's usage page
 tender lock | unlock | lock-toggle           # API kill-switch
 tender deposit <usd> [--reset-spent]         # Set Prepay deposit (optionally new cycle)
 tender topup <usd>                           # Add USD to deposit and clear 402 block
+tender cloud-credit [list] [--json]          # Show active Google Cloud / Developer Program credits
+tender cloud-credit add <usd>                # Record a Cloud credit grant (--months, --note)
+tender cloud-credit set <usd>                # Set active Cloud credit balance (--months, --note)
+tender cloud-credit clear                    # Expire active unspent Cloud credits
 tender record-spend <usd> --model <id>       # Log an external/manual API call
 tender ledger [--limit N] [--all] [--json]   # View recent API calls
 tender ledger --repair                       # Drop unreadable lines, keeping the original
@@ -78,6 +82,18 @@ Exit codes: `0` done, `1` failed and nothing bought, `2` bad arguments, `3` boug
 # ~/.config/tender/config.toml
 credit_read_every_mins = 15   # `tender bar` reads balances this often, only through a live grant
 credit_long_wait_days = 7     # empty for longer than this turns the lamp red
+
+# Optional: pin the Antigravity 5h image cap manually (unset learns it from complete 429 windows).
+# antigravity_estimated_cap = 400
+
+# Optional: Google Developer Program monthly Cloud credits that burn before Prepay cash.
+# [cloud_credit]
+# monthly_usd = 100.0
+# reset_day = 20
+# reset_time = "00:00"
+# reset_tz = "local"
+# valid_months = 12
+# since = "2026-12-20"        # optional YYYY-MM-DD start date to backfill missed drops
 
 [credits.elevenlabs]          # reader "elevenlabs": read from the API
 allowance = 122600

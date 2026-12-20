@@ -604,7 +604,13 @@ impl Board {
         match self.tab.get() {
             Tab::Overview => self.render_overview(snap, cfg, now),
             Tab::Resets => {
-                for w in credits_ui::resets(&snap.credits, &snap.agy, now, &self.open_detail_fn()) {
+                for w in credits_ui::resets(
+                    &snap.credits,
+                    &snap.agy,
+                    &snap.wallet,
+                    now,
+                    &self.open_detail_fn(),
+                ) {
                     self.content.append(&w);
                 }
             }
@@ -695,11 +701,15 @@ impl Board {
         agy_title.set_hexpand(true);
         let agy_val_str = if agy.on_cooldown {
             format!("0 / ~{} left", agy.estimated_cap)
+        } else if agy.exceeded_estimate {
+            format!("{} used · no 429 yet", agy.used)
         } else {
             format!("~{} / ~{} left", agy.remaining, agy.estimated_cap)
         };
         let agy_color = if agy.on_cooldown {
             "caution"
+        } else if agy.exceeded_estimate {
+            "frost"
         } else if agy.used == 0 {
             "dim"
         } else if agy.is_low(cfg.low_threshold_pct) {
@@ -714,6 +724,8 @@ impl Board {
 
         let agy_frac = if agy.on_cooldown || agy.estimated_cap == 0 {
             0.0
+        } else if agy.exceeded_estimate {
+            1.0
         } else {
             agy.remaining as f64 / agy.estimated_cap as f64
         };
@@ -769,8 +781,11 @@ impl Board {
         } else {
             "frost"
         };
+        let has_cloud = wallet.cloud_credit_remaining_usd > 0.0
+            || wallet.cloud_credit_spent_usd > 0.0
+            || wallet.next_cloud_credit_at.is_some();
         let api_val = label(
-            &format!("${:.2} / ${:.0}", wallet.spent_usd, wallet.deposit_usd),
+            &format!("${:.2} / ${:.0}", wallet.spent_usd, wallet.total_budget_usd),
             &["meter-val", api_color],
         );
         api_top.append(&api_title);
@@ -801,6 +816,31 @@ impl Board {
         api_sub.append(&api_l);
         api_sub.append(&api_r);
         api_card.append(&api_sub);
+        if has_cloud {
+            let cloud_sub = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+            let cloud_l = label(
+                &format!(
+                    "Cloud credit: ${:.2} left · Prepay: ${:.2}",
+                    wallet.cloud_credit_remaining_usd, wallet.prepay_remaining_usd
+                ),
+                &["small", "dim"],
+            );
+            cloud_l.set_hexpand(true);
+            cloud_sub.append(&cloud_l);
+            if let (Some(at), Some(usd)) =
+                (wallet.next_cloud_credit_at, wallet.next_cloud_credit_usd)
+            {
+                let cloud_r = label(
+                    &format!(
+                        "next +${usd:.0} {}",
+                        at.with_timezone(&Local).format("%b %-d")
+                    ),
+                    &["small", "dim"],
+                );
+                cloud_sub.append(&cloud_r);
+            }
+            api_card.append(&cloud_sub);
+        }
         self.content.append(&api_card);
         self.render_credit_cards(snap, now);
     }

@@ -34,7 +34,14 @@ pub fn ultra_note(ctx: &Ctx, allow_paid: bool) -> String {
     if agy.on_cooldown {
         "open (Antigravity on cooldown)".to_string()
     } else if agy.remaining == 0 {
-        "open (no included quota left by estimate)".to_string()
+        if allow_paid {
+            "open (--allow-paid)".to_string()
+        } else {
+            format!(
+                "gated ({} used, no 429 yet; use image-generator until 429 or pass --allow-paid)",
+                agy.used
+            )
+        }
     } else if allow_paid {
         "open (--allow-paid)".to_string()
     } else {

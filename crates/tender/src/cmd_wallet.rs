@@ -5,13 +5,17 @@ use chrono::{Local, Utc};
 use serde_json::json;
 use std::process::{Command, Stdio};
 use tender_core::Ctx;
-use tender_core::antigravity::TranscriptScanner;
+use tender_core::antigravity::{TranscriptScanner, scan_and_sync};
 use tender_core::api::notify_board_refresh;
 use tender_core::batch::job::{load_all_jobs, outstanding_jobs};
 use tender_core::batch::remote::unresolved_submits;
-use tender_core::config::MAX_DEPOSIT_USD;
+use tender_core::config::{CapSource, MAX_DEPOSIT_USD};
 use tender_core::lamp::{Lamp, batch_line, format_duration_hm, format_local_hhmm};
-use tender_core::ledger::{Ledger, LedgerEntry, State, append_ledger_entry};
+use tender_core::ledger::{
+    Activity, Ledger, LedgerEntry, State, active_grant_balances, add_manual_cloud_credit,
+    append_ledger_entry, credit_expiry, next_cloud_credit, settle_cloud_credits_to,
+    summarize_wallet, sync_cloud_credits,
+};
 use tender_core::models::resolve_model;
 use tender_core::snapshot::Snapshot;
 
@@ -51,6 +55,9 @@ pub fn status(rest: &[String]) -> Result<i32> {
             "antigravity": {
                 "used": agy.used,
                 "estimated_cap": agy.estimated_cap,
+                "cap_source": agy.cap_source,
+                "cap_confirmed": agy.cap_confirmed,
+                "exceeded_estimate": agy.exceeded_estimate,
                 "remaining": agy.remaining,
                 "on_cooldown": agy.on_cooldown,
                 "cooldown_model": agy.cooldown_model,
@@ -64,6 +71,13 @@ pub fn status(rest: &[String]) -> Result<i32> {
                 "reserved_usd": act.reserved_usd,
                 "remaining_usd": wallet.remaining_usd,
                 "saturation_pct": wallet.saturation_pct,
+                "prepay_spent_usd": wallet.prepay_spent_usd,
+                "prepay_remaining_usd": wallet.prepay_remaining_usd,
+                "cloud_credit_spent_usd": wallet.cloud_credit_spent_usd,
+                "cloud_credit_remaining_usd": wallet.cloud_credit_remaining_usd,
+                "total_budget_usd": wallet.total_budget_usd,
+                "next_cloud_credit_at": wallet.next_cloud_credit_at,
+                "next_cloud_credit_usd": wallet.next_cloud_credit_usd,
                 "calls_in_cycle": wallet.calls_in_cycle,
                 "today_spent_usd": wallet.today_spent_usd,
                 "today_calls": wallet.today_calls,
@@ -79,17 +93,29 @@ pub fn status(rest: &[String]) -> Result<i32> {
     }
 
     say!("Lamp: {} [{}]", lamp.text, lamp.class);
+    let cap_note = match agy.cap_source {
+        CapSource::Learned => ", learned cap",
+        CapSource::Config => ", config cap",
+        CapSource::Default => "",
+    };
     match (agy.on_cooldown, agy.reset_at) {
         (true, Some(r)) => say!(
-            "Antigravity 5h: 0 / ~{} left (ON RESET until {} / {} remaining; {} used, {} files)",
+            "Antigravity 5h: 0 / ~{} left (ON RESET until {} / {} remaining; {} used{cap_note}, {} files)",
             agy.estimated_cap,
             format_local_hhmm(r),
             format_duration_hm((r - now).num_seconds()),
             agy.used,
             agy.scanned_files
         ),
+        (false, Some(r)) if agy.exceeded_estimate => say!(
+            "Antigravity 5h: {} used, no 429 yet (rolls at {} / {}; {} files)",
+            agy.used,
+            format_local_hhmm(r),
+            format_duration_hm((r - now).num_seconds()),
+            agy.scanned_files
+        ),
         (false, Some(r)) => say!(
-            "Antigravity 5h: ~{} / ~{} left ({} used; rolls at {} / {}; {} files)",
+            "Antigravity 5h: ~{} / ~{} left ({} used{cap_note}; rolls at {} / {}; {} files)",
             agy.remaining,
             agy.estimated_cap,
             agy.used,
@@ -98,20 +124,47 @@ pub fn status(rest: &[String]) -> Result<i32> {
             agy.scanned_files
         ),
         _ => say!(
-            "Antigravity 5h: ~{} / ~{} left (idle; {} files)",
+            "Antigravity 5h: ~{} / ~{} left (idle{cap_note}; {} files)",
             agy.remaining,
             agy.estimated_cap,
             agy.scanned_files
         ),
     }
-    say!(
-        "Gemini API Prepay: ${:.4} spent / ${:.2} deposit ({:.1}% saturated, ${:.2} left, {} calls)",
-        wallet.spent_usd,
-        wallet.deposit_usd,
-        wallet.saturation_pct,
-        wallet.remaining_usd,
-        wallet.calls_in_cycle
-    );
+    let has_cloud = wallet.cloud_credit_remaining_usd > 0.0
+        || wallet.cloud_credit_spent_usd > 0.0
+        || wallet.next_cloud_credit_at.is_some();
+    if has_cloud {
+        say!(
+            "Gemini API Prepay: ${:.4} spent / ${:.2} deposit (${:.2} left, {} calls)",
+            wallet.prepay_spent_usd,
+            wallet.deposit_usd,
+            wallet.prepay_remaining_usd,
+            wallet.calls_in_cycle
+        );
+        let next = match (wallet.next_cloud_credit_at, wallet.next_cloud_credit_usd) {
+            (Some(at), Some(usd)) => format!(
+                " · next +${usd:.0} {}",
+                at.with_timezone(&Local).format("%b %-d")
+            ),
+            _ => String::new(),
+        };
+        say!(
+            "Gemini Cloud credit: ${:.2} left (${:.4} spent{next}) | total left: ${:.2} ({:.1}% saturated)",
+            wallet.cloud_credit_remaining_usd,
+            wallet.cloud_credit_spent_usd,
+            wallet.remaining_usd,
+            wallet.saturation_pct
+        );
+    } else {
+        say!(
+            "Gemini API Prepay: ${:.4} spent / ${:.2} deposit ({:.1}% saturated, ${:.2} left, {} calls)",
+            wallet.spent_usd,
+            wallet.deposit_usd,
+            wallet.saturation_pct,
+            wallet.remaining_usd,
+            wallet.calls_in_cycle
+        );
+    }
     say!(
         "API control: {} | today: ${:.4} ({} calls) | in flight: {} | reserved: ~${:.2}",
         if wallet.api_locked {
@@ -234,6 +287,163 @@ pub fn topup(rest: &[String]) -> Result<i32> {
         state.deposit_usd
     );
     Ok(0)
+}
+
+fn parse_months(a: &Parsed, default: u16) -> Result<u16> {
+    let months: u16 = a.number("--months")?.unwrap_or(default);
+    if months > 120 {
+        return Err(usage("--months must be between 0 and 120"));
+    }
+    Ok(months)
+}
+
+pub fn cloud_credit(rest: &[String]) -> Result<i32> {
+    let (sub, args) = match rest.first().map(String::as_str) {
+        Some(s) if !s.starts_with('-') => (s, &rest[1..]),
+        _ => ("list", rest),
+    };
+    let ctx = Ctx::from_env()?;
+    let now = Utc::now();
+    match sub {
+        "list" => {
+            let a = Spec {
+                cmd: "cloud-credit list",
+                values: &[],
+                repeatable: &[],
+                flags: &["--json"],
+                max_positional: 0,
+            }
+            .parse(args)?;
+            let mut state = State::load(&ctx.paths.state_file(), &ctx.cfg)?;
+            let _ = sync_cloud_credits(&ctx, &mut state, now);
+            let led = Ledger::load(&ctx.paths.ledger_file())?;
+            let active = active_grant_balances(&state, &led.entries, now);
+            let wallet = summarize_wallet(&state, &led.entries, &ctx.cfg, now, Activity::default());
+            let next = next_cloud_credit(&state, &ctx.cfg.cloud_credit, now);
+            if a.flag("--json") {
+                let grants: Vec<_> = active
+                    .iter()
+                    .map(|(g, rem)| {
+                        json!({
+                            "amount_usd": g.amount_usd,
+                            "remaining_usd": rem,
+                            "granted_at": g.granted_at,
+                            "expires_at": g.expires_at,
+                            "source": g.source,
+                            "note": g.note,
+                        })
+                    })
+                    .collect();
+                say_json(&json!({
+                    "remaining_usd": wallet.cloud_credit_remaining_usd,
+                    "spent_usd": wallet.cloud_credit_spent_usd,
+                    "next_at": next.map(|(t, _)| t),
+                    "next_usd": next.map(|(_, u)| u),
+                    "grants": grants,
+                }))?;
+                return Ok(0);
+            }
+            say!(
+                "Gemini Cloud credit: ${:.2} left (${:.4} spent in cycle)",
+                wallet.cloud_credit_remaining_usd,
+                wallet.cloud_credit_spent_usd
+            );
+            if let Some((at, usd)) = next {
+                say!(
+                    "Next scheduled drop: +${usd:.2} on {}",
+                    at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+                );
+            }
+            if active.is_empty() {
+                say!("no active Cloud credit grants");
+            } else {
+                for (g, rem) in active {
+                    let exp = g
+                        .expires_at
+                        .map(|t| t.with_timezone(&Local).format("%Y-%m-%d").to_string())
+                        .unwrap_or_else(|| "never".into());
+                    let note = g
+                        .note
+                        .as_deref()
+                        .map(|n| format!(" ({n})"))
+                        .unwrap_or_default();
+                    say!(
+                        "  {} | ${rem:.2} / ${:.2} | granted {} | expires {exp}{note}",
+                        if g.source.is_empty() {
+                            "manual"
+                        } else {
+                            &g.source
+                        },
+                        g.amount_usd,
+                        g.granted_at.with_timezone(&Local).format("%Y-%m-%d"),
+                    );
+                }
+            }
+            Ok(0)
+        }
+        "add" => {
+            let a = Spec {
+                cmd: "cloud-credit add",
+                values: &[&["--months"], &["--note"]],
+                repeatable: &[],
+                flags: &[],
+                max_positional: 1,
+            }
+            .parse(args)?;
+            let usd = one_amount(
+                &a,
+                "usage: tender cloud-credit add <usd> [--months N] [--note <text>]",
+            )?;
+            if usd <= 0.0 {
+                return Err(usage("cloud-credit add amount must be greater than zero"));
+            }
+            let months = parse_months(&a, ctx.cfg.cloud_credit.valid_months)?;
+            let note = a.value("--note").map(ToOwned::to_owned);
+            let _ = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
+                add_manual_cloud_credit(s, &ctx.cfg.cloud_credit, usd, months, note, now);
+            })?;
+            notify_board_refresh(&ctx.paths);
+            say!("added Cloud credit grant +${usd:.2}");
+            Ok(0)
+        }
+        "set" => {
+            let a = Spec {
+                cmd: "cloud-credit set",
+                values: &[&["--months"], &["--note"]],
+                repeatable: &[],
+                flags: &[],
+                max_positional: 1,
+            }
+            .parse(args)?;
+            let usd = one_amount(
+                &a,
+                "usage: tender cloud-credit set <usd> [--months N] [--note <text>]",
+            )?;
+            let months = parse_months(&a, ctx.cfg.cloud_credit.valid_months)?;
+            let note = a.value("--note").map(ToOwned::to_owned);
+            let expires_at = credit_expiry(now, months);
+            let led = Ledger::load(&ctx.paths.ledger_file())?;
+            let _ = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
+                settle_cloud_credits_to(s, &led.entries, usd, expires_at, note, now);
+            })?;
+            notify_board_refresh(&ctx.paths);
+            say!("Cloud credit balance set to ${usd:.2}");
+            Ok(0)
+        }
+        "clear" => {
+            none("cloud-credit clear", args)?;
+            let led = Ledger::load(&ctx.paths.ledger_file())?;
+            let _ = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
+                settle_cloud_credits_to(s, &led.entries, 0.0, None, None, now);
+            })?;
+            notify_board_refresh(&ctx.paths);
+            say!("active unspent Cloud credits cleared");
+            Ok(0)
+        }
+        other => Err(usage(format!(
+            "unknown cloud-credit action `{other}` (use list, add, set or clear)"
+        ))),
+    }
 }
 
 pub fn record_spend(rest: &[String]) -> Result<i32> {
@@ -482,21 +692,51 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
     } else if !missing.is_empty() {
         line(false, "brains:", format!("not a directory: {missing:?}"));
     } else {
-        let st = TranscriptScanner::default().scan(
-            &brains,
+        let mut st_for_scan = State::load(&p.state_file(), &ctx.cfg).unwrap_or_default();
+        let st = scan_and_sync(
+            &ctx,
+            &mut TranscriptScanner::default(),
+            &mut st_for_scan,
             Utc::now(),
-            ctx.cfg.antigravity_window_hours,
-            ctx.cfg.antigravity_estimated_cap,
         );
+        let src = match st.cap_source {
+            CapSource::Config => "config",
+            CapSource::Learned => "learned",
+            CapSource::Default => "default",
+        };
         line(
             true,
             "brains:",
             format!(
-                "{} dir(s), {} recent transcript(s), used={}/~{}",
+                "{} dir(s), {} recent transcript(s), used={}/~{} ({src})",
                 brains.len(),
                 st.scanned_files,
                 st.used,
                 st.estimated_cap
+            ),
+        );
+    }
+
+    if let Ok(state) = State::load(&p.state_file(), &ctx.cfg)
+        && (!state.cloud_credits.is_empty() || ctx.cfg.cloud_credit.enabled())
+    {
+        let now = Utc::now();
+        let led = Ledger::load(&p.ledger_file()).unwrap_or_default();
+        let active = active_grant_balances(&state, &led.entries, now);
+        let rem: f64 = active.iter().map(|(_, r)| *r).fold(0.0, |a, b| a + b);
+        let next = match next_cloud_credit(&state, &ctx.cfg.cloud_credit, now) {
+            Some((at, usd)) => format!(
+                ", next +${usd:.0} {}",
+                at.with_timezone(&Local).format("%Y-%m-%d")
+            ),
+            None => String::new(),
+        };
+        line(
+            true,
+            "cloud-credit:",
+            format!(
+                "${rem:.2} left across {} active grant(s){next}",
+                active.len()
             ),
         );
     }

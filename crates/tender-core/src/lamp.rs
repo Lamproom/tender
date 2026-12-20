@@ -171,6 +171,14 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
                 tag: None,
                 line: format!("Antigravity 5h on reset until {at}"),
             }
+        } else if agy.exceeded_estimate {
+            Fuel {
+                key: ANTIGRAVITY.into(),
+                ready: true,
+                wait_secs: wait,
+                tag: Some(format!("AG {}+", agy.used)),
+                line: format!("Antigravity 5h: {} used, no 429 yet", agy.used),
+            }
         } else {
             Fuel {
                 key: ANTIGRAVITY.into(),
@@ -302,6 +310,21 @@ impl Lamp {
                 "Antigravity 5h (NB2): 0 / ~{} left · ON RESET until {r_str}",
                 agy.estimated_cap
             )
+        } else if agy.exceeded_estimate {
+            let r_str = agy
+                .reset_at
+                .map(|r| {
+                    format!(
+                        " · rolls {} ({})",
+                        format_local_hhmm(r),
+                        format_duration_hm((r - now).num_seconds())
+                    )
+                })
+                .unwrap_or_default();
+            format!(
+                "Antigravity 5h (NB2): {} used (above ~{} est, no 429 yet){r_str}",
+                agy.used, agy.estimated_cap
+            )
         } else if agy.used > 0 {
             let r_str = agy
                 .reset_at
@@ -329,10 +352,21 @@ impl Lamp {
         } else {
             "unlocked"
         };
+        let has_cloud = wallet.cloud_credit_remaining_usd > 0.0
+            || wallet.cloud_credit_spent_usd > 0.0
+            || wallet.next_cloud_credit_at.is_some();
         let api_tip = if wallet.exhausted_402 {
             format!(
                 "Gemini API Prepay: EXHAUSTED (HTTP 402) · ${:.2} / ${:.2} · {lock_word}",
-                wallet.spent_usd, wallet.deposit_usd
+                wallet.spent_usd, wallet.total_budget_usd
+            )
+        } else if has_cloud {
+            format!(
+                "Gemini API ({}): ${:.2} left (${:.2} Cloud credit + ${:.2} Prepay) · {lock_word}",
+                cfg.default_model,
+                wallet.remaining_usd,
+                wallet.cloud_credit_remaining_usd,
+                wallet.prepay_remaining_usd
             )
         } else {
             format!(
@@ -370,7 +404,10 @@ impl Lamp {
         tip.push(hints.to_string());
         let tooltip = tip.join("\n");
 
-        let api_amount = format!("API ${:.0}/${:.0}", wallet.spent_usd, wallet.deposit_usd);
+        let api_amount = format!(
+            "API ${:.0}/${:.0}",
+            wallet.spent_usd, wallet.total_budget_usd
+        );
         let level = Level::of(snap, cfg, now);
         // Every empty service, longest wait first: `EL 19d · SU 5d · ME 4d`.
         let empties = || {
@@ -407,6 +444,7 @@ impl Lamp {
                 agy.remaining,
                 reset_hhmm.as_deref().unwrap_or("?")
             ),
+            Level::Ok if agy.exceeded_estimate => format!("{SPARK} {}+", agy.used),
             Level::Ok => format!("{SPARK} {}", agy.remaining),
             Level::Locked => format!("{SPARK} LOCK"),
             Level::Idle => SPARK.to_string(),
@@ -479,6 +517,9 @@ mod tests {
             agy: AntigravityStatus {
                 used: 0,
                 estimated_cap: 107,
+                cap_source: crate::config::CapSource::Default,
+                cap_confirmed: false,
+                exceeded_estimate: false,
                 remaining: 107,
                 window_start: None,
                 reset_at: None,
@@ -715,5 +756,44 @@ mod tests {
 
         snap.wallet.api_active = true;
         assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "api-active");
+    }
+
+    #[test]
+    fn exceeded_estimate_and_cloud_credits_display_cleanly() {
+        let mut cfg = Config::default();
+        let mut snap = base();
+        snap.agy.used = 150;
+        snap.agy.estimated_cap = 150;
+        snap.agy.remaining = 0;
+        snap.agy.exceeded_estimate = true;
+        snap.agy.reset_at = Some(Utc::now() + chrono::Duration::hours(2));
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.class, "ok");
+        assert!(lamp.text.contains("150+"), "{}", lamp.text);
+        assert!(lamp.tooltip.contains("no 429 yet"), "{}", lamp.tooltip);
+
+        cfg.notify_mode = NotifyMode::Full;
+        let full_lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(full_lamp.text, "AG 150+");
+
+        snap.wallet.cloud_credit_remaining_usd = 100.0;
+        snap.wallet.prepay_remaining_usd = 75.0;
+        snap.wallet.remaining_usd = 175.0;
+        snap.wallet.total_budget_usd = 200.0;
+        snap.wallet.spent_usd = 25.0;
+        snap.wallet.api_active = true;
+        let cloud_lamp = Lamp::build(&snap, &Config::default(), Utc::now());
+        assert!(
+            cloud_lamp.text.contains("API $25/$200"),
+            "{}",
+            cloud_lamp.text
+        );
+        assert!(
+            cloud_lamp
+                .tooltip
+                .contains("$175.00 left ($100.00 Cloud credit + $75.00 Prepay)"),
+            "{}",
+            cloud_lamp.tooltip
+        );
     }
 }

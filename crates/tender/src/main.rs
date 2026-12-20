@@ -60,6 +60,13 @@ Usage:
   tender deposit <usd> [--reset-spent]
                                   Set Prepay deposit limit (and optionally start new cycle)
   tender topup <usd>              Add USD to Prepay deposit limit and clear 402 block
+  tender cloud-credit [list] [--json]
+                                  Show active Google Cloud / Developer Program credits
+  tender cloud-credit add <usd> [--months N] [--note <text>]
+                                  Record a Cloud credit grant (burns before Prepay cash)
+  tender cloud-credit set <usd> [--months N] [--note <text>]
+                                  Set active Cloud credit balance without skewing history
+  tender cloud-credit clear       Expire active unspent Cloud credits
   tender record-spend <usd> --model <id> [--tag <label>] [--tokens-in N]
              [--tokens-img N] [--tokens-txt N] [--tier standard|batch] [--mark-active]
                                   Append an external/manual API call to ledger.jsonl
@@ -118,6 +125,7 @@ fn run(args: &[String]) -> Result<i32> {
         "lock-toggle" => cmd_wallet::set_lock("lock-toggle", None, rest),
         "deposit" => cmd_wallet::deposit(rest),
         "topup" => cmd_wallet::topup(rest),
+        "cloud-credit" => cmd_wallet::cloud_credit(rest),
         "record-spend" => cmd_wallet::record_spend(rest),
         "ledger" => cmd_wallet::ledger(rest),
         "open-billing" => cmd_wallet::open_billing(rest),

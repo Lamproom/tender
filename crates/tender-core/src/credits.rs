@@ -192,7 +192,7 @@ pub fn load_spends(path: &Path) -> Result<(Vec<Spend>, usize)> {
 
 // ---- Calendar ------------------------------------------------------------------------------
 
-fn date_in(t: DateTime<Utc>, utc: bool) -> NaiveDate {
+pub(crate) fn date_in(t: DateTime<Utc>, utc: bool) -> NaiveDate {
     if utc {
         t.date_naive()
     } else {
@@ -200,7 +200,7 @@ fn date_in(t: DateTime<Utc>, utc: bool) -> NaiveDate {
     }
 }
 
-fn days_in_month(y: i32, m: u32) -> u32 {
+pub(crate) fn days_in_month(y: i32, m: u32) -> u32 {
     let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
     NaiveDate::from_ymd_opt(ny, nm, 1)
         .and_then(|d| d.pred_opt())
@@ -208,17 +208,23 @@ fn days_in_month(y: i32, m: u32) -> u32 {
         .unwrap_or(28)
 }
 
-fn add_months(y: i32, m: u32, delta: i32) -> (i32, u32) {
+pub(crate) fn add_months(y: i32, m: u32, delta: i32) -> (i32, u32) {
     let idx = y * 12 + m as i32 - 1 + delta;
     (idx.div_euclid(12), idx.rem_euclid(12) as u32 + 1)
 }
 
-/// The reset on `day` (clamped to the month's end) of year `y`, month `m`.
-fn occurrence(c: &CreditConfig, day: u32, y: i32, m: u32) -> Option<DateTime<Utc>> {
-    let (h, mi) = c.reset_hm();
+/// The reset on `day` (clamped to the month's end) of year `y`, month `m`, on the UTC or local clock.
+pub(crate) fn occurrence_at(
+    day: u32,
+    hm: (u32, u32),
+    utc: bool,
+    y: i32,
+    m: u32,
+) -> Option<DateTime<Utc>> {
+    let (h, mi) = hm;
     let naive =
         NaiveDate::from_ymd_opt(y, m, day.min(days_in_month(y, m)))?.and_hms_opt(h, mi, 0)?;
-    if c.is_utc() {
+    if utc {
         return Some(Utc.from_utc_datetime(&naive));
     }
     match Local.from_local_datetime(&naive) {
@@ -232,12 +238,17 @@ fn occurrence(c: &CreditConfig, day: u32, y: i32, m: u32) -> Option<DateTime<Utc
 }
 
 /// The configured resets just before and after `t`: `prev <= t < next`.
-fn around(c: &CreditConfig, day: u32, t: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
-    let d = date_in(t, c.is_utc());
+pub(crate) fn around_at(
+    day: u32,
+    hm: (u32, u32),
+    utc: bool,
+    t: DateTime<Utc>,
+) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    let d = date_in(t, utc);
     let list: Vec<DateTime<Utc>> = (-2..=2)
         .filter_map(|delta| {
             let (y, m) = add_months(d.year(), d.month(), delta);
-            occurrence(c, day, y, m)
+            occurrence_at(day, hm, utc, y, m)
         })
         .collect();
     list.windows(2)
@@ -245,8 +256,13 @@ fn around(c: &CreditConfig, day: u32, t: DateTime<Utc>) -> Option<(DateTime<Utc>
         .map(|w| (w[0], w[1]))
 }
 
+/// The configured resets just before and after `t`: `prev <= t < next`.
+fn around(c: &CreditConfig, day: u32, t: DateTime<Utc>) -> Option<(DateTime<Utc>, DateTime<Utc>)> {
+    around_at(day, c.reset_hm(), c.is_utc(), t)
+}
+
 /// The same instant a month later or earlier (the day clamped to the month's end), in UTC.
-fn shift_month(t: DateTime<Utc>, delta: i32) -> DateTime<Utc> {
+pub(crate) fn shift_month(t: DateTime<Utc>, delta: i32) -> DateTime<Utc> {
     let (y, m) = add_months(t.year(), t.month(), delta);
     let day = t.day().min(days_in_month(y, m));
     NaiveDate::from_ymd_opt(y, m, day)

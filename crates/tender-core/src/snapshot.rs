@@ -5,10 +5,13 @@ use anyhow::Result;
 use chrono::{DateTime, Utc};
 
 use crate::Ctx;
-use crate::antigravity::{AntigravityStatus, TranscriptScanner};
+use crate::antigravity::{AntigravityStatus, TranscriptScanner, scan_and_sync};
 use crate::batch::job::count_batches;
 use crate::credits::{self, CreditsState, ServiceView, Spend, load_spends, views};
-use crate::ledger::{Activity, Ledger, State, WalletSummary, live_markers, summarize_wallet};
+use crate::ledger::{
+    Activity, Ledger, State, WalletSummary, live_markers, summarize_wallet, sync_cloud_credits,
+    sync_cloud_credits_in_state,
+};
 use crate::paths::Paths;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -77,13 +80,11 @@ impl Snapshot {
     /// Fails when state or the ledger cannot be read at all.
     pub fn load(ctx: &Ctx, scanner: &mut TranscriptScanner, now: DateTime<Utc>) -> Result<Self> {
         let cfg = &ctx.cfg;
-        let agy = scanner.scan(
-            &ctx.paths.brain_dirs(&cfg.antigravity_brain_dirs),
-            now,
-            cfg.antigravity_window_hours,
-            cfg.antigravity_estimated_cap,
-        );
-        let state = State::load(&ctx.paths.state_file(), cfg)?;
+        let mut state = State::load(&ctx.paths.state_file(), cfg)?;
+        if sync_cloud_credits(ctx, &mut state, now).is_err() {
+            sync_cloud_credits_in_state(&mut state, &cfg.cloud_credit, now);
+        }
+        let agy = scan_and_sync(ctx, scanner, &mut state, now);
         let act = activity(&ctx.paths, now);
         let (wallet, bad_lines) = load_wallet(ctx, &state, act, now)?;
         let mut problems = Vec::new();

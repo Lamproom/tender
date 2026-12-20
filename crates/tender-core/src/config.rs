@@ -8,6 +8,22 @@ use std::path::Path;
 /// Larger than any real Prepay balance; keeps sums finite.
 pub const MAX_DEPOSIT_USD: f64 = 1_000_000.0;
 
+/// Fallback 5-hour Antigravity cap before a complete 429 window has been seen.
+pub const DEFAULT_ANTIGRAVITY_CAP: u32 = 107;
+
+/// Where the displayed Antigravity 5-hour cap came from.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CapSource {
+    /// Explicitly pinned via `antigravity_estimated_cap` in config.toml.
+    Config,
+    /// Learned from local transcripts (a complete 429 window, or usage exceeding the prior cap).
+    Learned,
+    /// Built-in default before anything has been learned or configured.
+    #[default]
+    Default,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BarConfig {
@@ -223,11 +239,83 @@ pub fn parse_hm(raw: &str) -> Option<(u32, u32)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
+/// Monthly Google Cloud / Developer Program credit (`[cloud_credit]` in config.toml)
+/// that applies to Gemini API usage before touching Prepay cash.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CloudCreditConfig {
+    /// USD granted each month (0 disables scheduled grants).
+    pub monthly_usd: f64,
+    /// Day of the month the grant lands (1-31; past a month's end means its last day).
+    pub reset_day: Option<u8>,
+    /// `HH:MM` on that day.
+    pub reset_time: String,
+    /// `local` or `utc`: the clock `reset_time` is read on.
+    pub reset_tz: String,
+    /// Months each grant remains valid (default 12; 0 means no expiration).
+    pub valid_months: u16,
+    /// Optional start date (`"YYYY-MM-DD"`) to backfill monthly grants on first sync.
+    pub since: Option<chrono::NaiveDate>,
+}
+
+impl Default for CloudCreditConfig {
+    fn default() -> Self {
+        Self {
+            monthly_usd: 0.0,
+            reset_day: None,
+            reset_time: "00:00".to_string(),
+            reset_tz: "local".to_string(),
+            valid_months: 12,
+            since: None,
+        }
+    }
+}
+
+impl CloudCreditConfig {
+    pub fn enabled(&self) -> bool {
+        self.monthly_usd > 0.0 && self.reset_day.is_some()
+    }
+
+    pub fn is_utc(&self) -> bool {
+        self.reset_tz.eq_ignore_ascii_case("utc")
+    }
+
+    /// `reset_time` as hours and minutes. Validated on load.
+    pub fn reset_hm(&self) -> (u32, u32) {
+        parse_hm(&self.reset_time).unwrap_or((0, 0))
+    }
+
+    fn validate(&self) -> Result<()> {
+        if !(0.0..=MAX_DEPOSIT_USD).contains(&self.monthly_usd) {
+            bail!("[cloud_credit] monthly_usd must be between 0 and {MAX_DEPOSIT_USD}");
+        }
+        if let Some(d) = self.reset_day
+            && !(1..=31).contains(&d)
+        {
+            bail!("[cloud_credit] reset_day must be between 1 and 31");
+        }
+        if self.monthly_usd > 0.0 && self.reset_day.is_none() {
+            bail!("[cloud_credit] reset_day is required when monthly_usd > 0");
+        }
+        if parse_hm(&self.reset_time).is_none() {
+            bail!("[cloud_credit] reset_time must be HH:MM, like \"00:00\"");
+        }
+        if !self.is_utc() && !self.reset_tz.eq_ignore_ascii_case("local") {
+            bail!("[cloud_credit] reset_tz must be \"local\" or \"utc\"");
+        }
+        if self.valid_months > 120 {
+            bail!("[cloud_credit] valid_months must be between 0 and 120");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub antigravity_window_hours: u64,
-    pub antigravity_estimated_cap: u32,
+    /// Optional manual override for the 5-hour Antigravity cap; when unset, tender learns it.
+    pub antigravity_estimated_cap: Option<u32>,
     pub low_threshold_pct: u8,
     pub api_active_hold_secs: u64,
     pub api_warn_pct: u8,
@@ -248,6 +336,7 @@ pub struct Config {
     /// Services the lamp leaves out: `antigravity` or a `[credits.<key>]` key. The drawer still
     /// shows them.
     pub notify_exclude: Vec<String>,
+    pub cloud_credit: CloudCreditConfig,
     pub credits: BTreeMap<String, CreditConfig>,
 }
 
@@ -255,7 +344,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             antigravity_window_hours: 5,
-            antigravity_estimated_cap: 107,
+            antigravity_estimated_cap: None,
             low_threshold_pct: 20,
             api_active_hold_secs: 600,
             api_warn_pct: 85,
@@ -270,6 +359,7 @@ impl Default for Config {
             credit_long_wait_days: 7,
             notify_mode: NotifyMode::Empty,
             notify_exclude: Vec::new(),
+            cloud_credit: CloudCreditConfig::default(),
             credits: BTreeMap::new(),
         }
     }
@@ -302,9 +392,13 @@ impl Config {
         if !(1..=168).contains(&self.antigravity_window_hours) {
             bail!("antigravity_window_hours must be between 1 and 168");
         }
+        if self.antigravity_estimated_cap == Some(0) {
+            bail!("antigravity_estimated_cap must be at least 1");
+        }
         if self.low_threshold_pct > 100 || self.api_warn_pct > 100 {
             bail!("low_threshold_pct and api_warn_pct must be at most 100");
         }
+        self.cloud_credit.validate()?;
         for (key, c) in &self.credits {
             c.validate(key)?;
         }
@@ -319,6 +413,17 @@ impl Config {
             }
         }
         Ok(())
+    }
+
+    /// Resolve the Antigravity 5-hour cap and where it came from.
+    pub fn antigravity_cap(&self, learned: Option<u32>) -> (u32, CapSource) {
+        if let Some(c) = self.antigravity_estimated_cap {
+            (c, CapSource::Config)
+        } else if let Some(l) = learned.filter(|n| *n > 0) {
+            (l, CapSource::Learned)
+        } else {
+            (DEFAULT_ANTIGRAVITY_CAP, CapSource::Default)
+        }
     }
 
     /// Whether the lamp watches this service (`antigravity` or a credit key).
@@ -340,10 +445,13 @@ mod tests {
         let dir = TempDir::new("cfg-missing");
         let cfg = Config::load(&dir.path().join("config.toml")).unwrap();
         assert_eq!(cfg.antigravity_window_hours, 5);
-        assert_eq!(cfg.antigravity_estimated_cap, 107);
+        assert_eq!(cfg.antigravity_estimated_cap, None);
+        assert_eq!(cfg.antigravity_cap(None), (107, CapSource::Default));
+        assert_eq!(cfg.antigravity_cap(Some(408)), (408, CapSource::Learned));
         assert_eq!(cfg.default_model, "gemini-nano-banana-2.1");
         assert!((cfg.default_deposit_usd - 100.0).abs() < 1e-9);
         assert_eq!(cfg.bar.namespace, "waybar");
+        assert!(!cfg.cloud_credit.enabled());
     }
 
     #[test]
@@ -352,7 +460,8 @@ mod tests {
         let tmp = dir.path().join("config.toml");
         std::fs::write(&tmp, "antigravity_estimated_cap = 120\napi_warn_pct = 90\n").unwrap();
         let cfg = Config::load(&tmp).unwrap();
-        assert_eq!(cfg.antigravity_estimated_cap, 120);
+        assert_eq!(cfg.antigravity_estimated_cap, Some(120));
+        assert_eq!(cfg.antigravity_cap(Some(408)), (120, CapSource::Config));
         assert_eq!(cfg.api_warn_pct, 90);
         assert_eq!(cfg.default_model, "gemini-nano-banana-2.1");
         assert_eq!(cfg.bar.namespace, "waybar");
@@ -369,8 +478,18 @@ mod tests {
             "max_single_call_usd = nan",
             "max_single_call_usd = 0.0",
             "antigravity_window_hours = 0",
+            "antigravity_estimated_cap = 0",
             "api_warn_pct = 250",
             "not toml at all",
+            "[cloud_credit]\nmonthly_usd = 100.0",
+            "[cloud_credit]\nmonthly_usd = -5.0\nreset_day = 20",
+            "[cloud_credit]\nmonthly_usd = nan\nreset_day = 20",
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = 0",
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = 32",
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = 20\nreset_time = \"25:00\"",
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = 20\nreset_tz = \"mars\"",
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = 20\nvalid_months = 121",
+            "[cloud_credit]\nmonthly_usd = 40.0\nreset_day = 20\nunknown_field = true",
             "[credits.meshy]\nreset_day = 0",
             "[credits.meshy]\nreset_day = 32",
             "[credits.meshy]\nreset_time = \"25:00\"",
@@ -385,6 +504,26 @@ mod tests {
             std::fs::write(&p, bad).unwrap();
             assert!(Config::load(&p).is_err(), "accepted: {bad}");
         }
+    }
+
+    #[test]
+    fn cloud_credit_reads_from_toml() {
+        let dir = TempDir::new("cfg-cloud");
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            "[cloud_credit]\nmonthly_usd = 100.0\nreset_day = 20\nreset_time = \"09:30\"\nreset_tz = \"utc\"\nvalid_months = 12\nsince = \"2026-12-20\"\n",
+        )
+        .unwrap();
+        let cfg = Config::load(&p).unwrap();
+        let cc = &cfg.cloud_credit;
+        assert!(cc.enabled());
+        assert!((cc.monthly_usd - 100.0).abs() < 1e-9);
+        assert_eq!(cc.reset_day, Some(20));
+        assert_eq!(cc.reset_hm(), (9, 30));
+        assert!(cc.is_utc());
+        assert_eq!(cc.valid_months, 12);
+        assert_eq!(cc.since, chrono::NaiveDate::from_ymd_opt(2026, 12, 20));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use tender_core::credits::{
     Access, Empty, Freshness, ResetSource, ServiceView, Spend, access, format_wait, format_when,
     thousands,
 };
+use tender_core::ledger::WalletSummary;
 
 /// The shared palette, for what cairo draws.
 const FROST: (f64, f64, f64) = unit(palette::FROST);
@@ -426,6 +427,7 @@ fn day_header(now: DateTime<Utc>) -> gtk::DrawingArea {
 pub fn resets(
     views: &[ServiceView],
     agy: &AntigravityStatus,
+    wallet: &WalletSummary,
     now: DateTime<Utc>,
     on_open: &OnKey,
 ) -> Vec<gtk::Widget> {
@@ -484,6 +486,17 @@ pub fn resets(
             what: "Antigravity 5h".into(),
             sub: format!("rolling window, ~{} images", agy.estimated_cap),
             wait: format_wait((r - now).num_seconds()),
+            key: None,
+            guess: false,
+        });
+    }
+    if let (Some(at), Some(usd)) = (wallet.next_cloud_credit_at, wallet.next_cloud_credit_usd) {
+        rows.push(Row {
+            at: Some(at),
+            when: at.with_timezone(&Local).format("%b %-d").to_string(),
+            what: format!("Gemini Cloud credit: +${usd:.0}"),
+            sub: "cloud_credit in config.toml".into(),
+            wait: format_wait((at - now).num_seconds()),
             key: None,
             guess: false,
         });
