@@ -61,6 +61,7 @@ Each output needs its own path ending in .png, .webp or .jpg, and an existing fi
 - Always pass `--tag <project-or-task>` so every ledger row is attributable.
 - If `tender` fails with `Antigravity Ultra 5h quota still has ...`, use Antigravity's `image-generator` instead (or pass `--allow-paid` only when explicitly appropriate).
 - Unlocking, top-ups, deposits, `tender cloud-credit add/set/clear`, `tender ledger --repair` and `tender batch discard --force` are Nate's to run. If `tender` fails with `API is locked by tender`, HTTP 402, the local deposit cap, or unreadable records, stop and ask.
+- On Antigravity `image-generator` / `generate_image` HTTP 503 ("No capacity") or 429 quota errors, do not run tight retry loops: back off after 2 consecutive 503s, and switch to `tender batch submit` once an actual 429 cooldown is hit.
 
 ## Monthly credits (ElevenLabs, Suno, Meshy)
 
