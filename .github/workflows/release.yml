@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   release:
-    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.3
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.5.0
     permissions:
       contents: write
     with:

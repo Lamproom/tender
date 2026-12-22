@@ -1,7 +1,7 @@
 //! Drawer widgets for monthly credit services: cards, the resets timeline, the detail view and
 //! the spend rows of the ledger.
 
-use bar_anchor::palette::{self, unit};
+use bar_anchor::look::Ink;
 use bar_anchor::widgets::{self, Status, label, set_status, wrapped};
 use chrono::{DateTime, Datelike, Duration, Local, NaiveDate, Utc};
 use gtk::prelude::*;
@@ -12,13 +12,6 @@ use tender_core::credits::{
     thousands,
 };
 use tender_core::ledger::WalletSummary;
-
-/// The shared palette, for what cairo draws.
-const FROST: (f64, f64, f64) = unit(palette::FROST);
-const CAUTION: (f64, f64, f64) = unit(palette::CAUTION);
-const DIM: (f64, f64, f64) = unit(palette::DIM);
-const GO: (f64, f64, f64) = unit(palette::GO);
-const FG: (f64, f64, f64) = unit(palette::FG);
 
 pub type OnKey = Rc<dyn Fn(&str)>;
 
@@ -374,14 +367,15 @@ fn lane(v: &ServiceView, now: DateTime<Utc>) -> gtk::Widget {
     let area = gtk::DrawingArea::new();
     area.set_content_height(14);
     area.set_hexpand(true);
-    area.set_draw_func(move |_, cr, w, h| {
+    area.set_draw_func(move |area, cr, w, h| {
+        let ink = Ink::of(area);
         let (w, h) = (f64::from(w), f64::from(h));
         let (x0, x1) = (today * w, at * w);
-        cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.35);
+        cr.set_source_rgba(ink.frost.0, ink.frost.1, ink.frost.2, 0.35);
         cr.rectangle(x0, h / 2.0 - 3.0, (x1 - x0).max(2.0), 6.0);
         let _ = cr.fill();
         if !beyond {
-            let c = if dashed { CAUTION } else { FROST };
+            let c = if dashed { ink.caution } else { ink.frost };
             cr.set_source_rgb(c.0, c.1, c.2);
             cr.set_line_width(2.0);
             if dashed {
@@ -401,7 +395,8 @@ fn day_header(now: DateTime<Utc>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_height(12);
     area.set_hexpand(true);
-    area.set_draw_func(move |_, cr, w, _| {
+    area.set_draw_func(move |area, cr, w, _| {
+        let ink = Ink::of(area);
         let w = f64::from(w);
         cr.select_font_face(
             "monospace",
@@ -414,7 +409,7 @@ fn day_header(now: DateTime<Utc>) -> gtk::DrawingArea {
                 continue;
             }
             let x = (f64::from(d) - 1.0) / f64::from(days) * w;
-            let c = if d == today { FROST } else { DIM };
+            let c = if d == today { ink.frost } else { ink.dim };
             cr.set_source_rgb(c.0, c.1, c.2);
             cr.move_to(x, 10.0);
             let _ = cr.show_text(&d.to_string());
@@ -617,25 +612,26 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
     let area = gtk::DrawingArea::new();
     area.set_content_height(112);
     area.set_hexpand(true);
-    area.set_draw_func(move |_, cr, w, h| {
+    area.set_draw_func(move |area, cr, w, h| {
+        let ink = Ink::of(area);
         let (w, h) = (f64::from(w), f64::from(h));
         let span = (end - start).num_seconds().max(1) as f64;
         let x = |t: DateTime<Utc>| {
             4.0 + ((t - start).num_seconds() as f64 / span).clamp(0.0, 1.0) * (w - 8.0)
         };
         let y = |n: f64| 6.0 + (1.0 - (n / top).clamp(0.0, 1.0)) * (h - 14.0);
-        cr.set_source_rgba(FG.0, FG.1, FG.2, 0.12);
+        cr.set_source_rgba(ink.fg.0, ink.fg.1, ink.fg.2, 0.12);
         cr.set_line_width(1.0);
         cr.move_to(4.0, y(0.0));
         cr.line_to(w - 4.0, y(0.0));
         let _ = cr.stroke();
-        cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.35);
+        cr.set_source_rgba(ink.frost.0, ink.frost.1, ink.frost.2, 0.35);
         cr.set_dash(&[2.0, 3.0], 0.0);
         cr.move_to(x(now), 0.0);
         cr.line_to(x(now), h);
         let _ = cr.stroke();
         cr.set_dash(&[], 0.0);
-        cr.set_source_rgb(FROST.0, FROST.1, FROST.2);
+        cr.set_source_rgb(ink.frost.0, ink.frost.1, ink.frost.2);
         cr.set_line_width(2.0);
         for (i, (t, n)) in points.iter().enumerate() {
             if i == 0 {
@@ -653,14 +649,14 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
         }
         let _ = cr.stroke();
         if let (Some(l), Some(p)) = (left, projected) {
-            cr.set_source_rgba(FROST.0, FROST.1, FROST.2, 0.6);
+            cr.set_source_rgba(ink.frost.0, ink.frost.1, ink.frost.2, 0.6);
             cr.set_dash(&[4.0, 4.0], 0.0);
             let stop = out_at.unwrap_or(end);
             cr.move_to(x(now), y(l as f64));
             cr.line_to(x(stop), y(p.max(0) as f64));
             let _ = cr.stroke();
             cr.set_dash(&[], 0.0);
-            let c = if p >= 0 { GO } else { CAUTION };
+            let c = if p >= 0 { ink.go } else { ink.caution };
             cr.set_source_rgb(c.0, c.1, c.2);
             cr.arc(
                 x(stop) - 3.0,
@@ -672,7 +668,7 @@ fn chart(v: &ServiceView, now: DateTime<Utc>) -> gtk::DrawingArea {
             let _ = cr.stroke();
         }
         if let Some(l) = left {
-            cr.set_source_rgb(FROST.0, FROST.1, FROST.2);
+            cr.set_source_rgb(ink.frost.0, ink.frost.1, ink.frost.2);
             cr.arc(x(now), y(l as f64), 3.5, 0.0, std::f64::consts::TAU);
             let _ = cr.fill();
         }
