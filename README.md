@@ -11,7 +11,6 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/Lamproom/tender/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/tender/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://github.com/Lamproom/tender/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tender?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.4)-ebcb8b" alt="Early, version 0.4">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
@@ -166,7 +165,7 @@ paru -Sy --pkgbuilds && paru -S lamproom-tender-bin
 tender doctor
 ```
 
-Linux binaries for x86_64 and aarch64 are on the [releases page](https://github.com/Lamproom/tender/releases). Both need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself:
+Linux binaries for x86_64 are on the [releases page](https://github.com/Lamproom/tender/releases). They need `gtk4` and `gtk4-layer-shell` for the drawer. To build it yourself (including on aarch64):
 
 ```sh
 sudo pacman -S --needed gtk4 gtk4-layer-shell
