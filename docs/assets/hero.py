@@ -269,11 +269,11 @@ STILL = 7.4  # reduced motion: the drawer locked, the call refused
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills. Tender's spark turns amber and shows 16:05, when "
+    "A dark desktop under a floating Gantry bar of frosted pills. Tender's four fuel tanks show the first tank red and 16:05, when "
     "Antigravity's 5-hour image quota comes back, and in a terminal an agent says it will buy the capsule art on "
-    "Gemini API Prepay instead. A click on the spark opens the Tender drawer: Antigravity 5h at 0 of about 107 "
+    "Gemini API Prepay instead. A click on the fuel tanks opens the Tender drawer: Antigravity 5h at 0 of about 107 "
     "until 16:05, Gemini API Prepay at $13.99 of $100, and ElevenLabs at 87,690 of 122,600 credits, over Lock "
-    "API, +$25, Billing and Read balances. A click on Lock API locks paid calls: the spark adds LOCK, the drawer "
+    "API, +$25, Billing and Read balances. A click on Lock API locks paid calls: the tanks add LOCK, the drawer "
     "says paid API calls are locked and the button becomes Unlock API, and the agent's tender gen is refused "
     "with exit 5 before it buys anything. A click outside closes the drawer."
 )
@@ -281,14 +281,12 @@ ALT = (
 hero = kit.Hero(T, STILL, ALT, changes={
     # The bar names the focused window: the agent's terminal.
     "hyprland/window": [(0.0, "storefront")],
+    "custom/tannoy": [(0.0, "stopped")],
     "custom/tender": [(RESET_SEEN, "on-reset"), (CLICK_LOCK + LAG, "on-reset-locked"), (RESET, "idle")],
 })
 # The camera: the terminal, the drawer above the lamps and the right of the
-# bar, a faithful crop of the 1920x1080 desk. Its edges fall between pills
-# in every state of the spark (a wider spark pushes the lamps and Tannoy
-# left): after the window title and before Tannoy's cover on the left,
-# between Timetable and Steam on the right.
-VIEW_X = 612
+# bar, a faithful crop of the 1920x1080 desk.
+VIEW_X = 720
 hero.view(kit.View(VIEW_X, 1080 - kit.CANVAS_H, kit.CANVAS_W))
 
 # The terminal the agent works in, left of the drawer.
