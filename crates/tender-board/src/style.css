@@ -134,3 +134,22 @@ button.flat-chip.active {
 .tile.still:hover {
     background: @ba_tile;
 }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .small { font-size: 12.5px; }
+window.drawer.scale-comfort .banner { font-size: 13px; }
+window.drawer.scale-comfort .meter-title,
+window.drawer.scale-comfort .meter-val { font-size: 14px; }
+window.drawer.scale-comfort .big-number { font-size: 30px; }
+window.drawer.scale-comfort .abbr,
+window.drawer.scale-comfort .lane-unset { font-size: 11.5px; }
+window.drawer.scale-comfort .detail-title { font-size: 19.5px; }
+
+window.drawer.scale-large .small { font-size: 13.5px; }
+window.drawer.scale-large .banner { font-size: 14.5px; }
+window.drawer.scale-large .meter-title,
+window.drawer.scale-large .meter-val { font-size: 15px; }
+window.drawer.scale-large .big-number { font-size: 32.5px; }
+window.drawer.scale-large .abbr,
+window.drawer.scale-large .lane-unset { font-size: 12.5px; }
+window.drawer.scale-large .detail-title { font-size: 21px; }

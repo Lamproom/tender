@@ -7,7 +7,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.0"
+version = "0.6.1"
 edition = "2024"
 rust-version = "1.92"
 license = "MIT"
@@ -15,7 +15,7 @@ repository = "https://github.com/Lamproom/tender"
 authors = ["Nathaniel Inman"]
 
 [workspace.dependencies]
-bar-anchor = { git = "https://github.com/Lamproom/bar-anchor", tag = "v0.5.0" }
+bar-anchor = { git = "https://github.com/Lamproom/bar-anchor", tag = "v0.7.0" }
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
