@@ -21,6 +21,10 @@
   <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Tender's four fuel tanks show the first tank red and 16:05, when Antigravity's 5-hour image quota comes back, and in a terminal an agent says it will buy the capsule art on Gemini API Prepay instead. A click on the fuel tanks opens the Tender drawer: Antigravity 5h at 0 of about 107 until 16:05, Gemini API Prepay at $13.99 of $100, and ElevenLabs at 87,690 of 122,600 credits, over Lock API, +$25, Billing and Read balances. A click on Lock API locks paid calls: the tanks add LOCK, the drawer says paid API calls are locked and the button becomes Unlock API, and the agent's tender gen is refused with exit 5 before it buys anything. A click outside closes the drawer.">
 </p>
 
+<!-- docs -->
+<p align="center"><a href="https://lamproom.github.io/tender/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
+<!-- /docs -->
+
 Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local transcripts, wraps paid Gemini API Prepay image calls behind an image-only model allowlist and `broker` (`NANO_BANANA_API_KEY`), records exact per-call spend from API token metadata, tracks the monthly credits of other generation services and when each refills, and puts a Nord lamp + GTK4 layer-shell drawer in Waybar.
 
 ## Features
