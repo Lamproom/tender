@@ -116,6 +116,31 @@ reset_day = 12
 
 Where a reset time comes from, in order: the service's API (ElevenLabs reports its next reset), `reset_day`, and, when there is no `reset_day`, the day of the last refill tender saw. `tender bar` never asks broker for a grant: every `credit_read_every_mins` it runs `tender credits read --if-granted`, which reads Suno (when signed in) and only the services whose key already has a live grant (someone just used that service), so no window ever pops up. `r` in the drawer, its Read buttons and `tender credits read` ask once for every key they need.
 
+### Every other key
+
+Each has a default, so leave out what you don't change:
+
+```toml
+antigravity_window_hours = 5      # length of Antigravity's image quota window (1-168)
+low_threshold_pct = 20            # Antigravity's tank turns amber at or under this share left
+antigravity_brain_dirs = []       # more brain/ folders to scan for transcripts, beside the
+                                  # ones under ~/.t3 and ~/.gemini that tender finds itself
+default_model = "gemini-nano-banana-2.1"   # the model `tender gen` uses without --model
+default_deposit_usd = 100.0       # the Prepay deposit the wallet counts down from
+max_single_call_usd = 0.50        # refuse any one paid call that would cost more (exit 5)
+api_warn_pct = 85                 # the Prepay tank turns red at this share of the deposit spent
+api_active_hold_secs = 600        # the lamp shows the API as in use this long after a paid call
+billing_url = "https://aistudio.google.com/billing"   # what the drawer's Billing button opens
+
+[bar]
+namespace = "waybar"              # the bar's layer-shell namespace, to find its edge
+drawer_width = 388                # the drawer's width in pixels (at least 368)
+
+[credits.elevenlabs]
+group = "audio"                   # drawer section: audio, 3d, images, video, text or your own
+plan = "Creator"                  # plan name shown when the reading doesn't give one
+```
+
 ### Suno sign-in
 
 Suno hands out no API keys; its API takes an OAuth sign-in instead. Until tender has one, Suno's card has a footer, "Tender can't read Suno yet", with a Log in button (its detail view says the same at more length). Log in (or `tender credits login suno`) registers tender with Suno, opens Suno's approval page in your browser and waits up to ten minutes for you to approve it. While it waits, the footer says when the wait ends ("Approve in your browser by 10:42") and its button becomes Open sign-in, which brings the same page back (handy when it opened in a browser window on another workspace). Tender asks only for `api:v0` (every Suno API call needs it), `profile:read` and `offline_access`: it can read the balance and keep reading it, but never spend credits (that takes `credits:spend`, which tender never asks for). If a read fails, the drawer's notice fades, but `$XDG_RUNTIME_DIR/tender/board.log` keeps the whole error. The token lives in `~/.local/state/tender/suno-auth.json`, readable only by you, and tender renews it as it goes (it isn't kept in broker because every renewal replaces it). If Suno stops accepting it, tender deletes it and the card asks you to log in again. `tender credits logout suno` revokes and deletes it. To keep reporting Suno by hand instead, set `reader = "manual"`.
