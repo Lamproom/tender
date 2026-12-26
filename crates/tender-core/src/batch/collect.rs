@@ -15,7 +15,7 @@ use super::job::{
 use super::remote::poll_locked;
 use crate::Ctx;
 use crate::api::notify_board_refresh;
-use crate::http::{ApiClient, MAX_BATCH_RESPONSE_BYTES};
+use crate::http::ApiClient;
 use crate::image_out::{NotAnImage, rescue, write_image};
 use crate::ledger::{Ledger, LedgerEntry, State, append_ledger_entry};
 use crate::models::{
@@ -122,48 +122,18 @@ fn extract_image(resp: &Value) -> Result<Vec<u8>> {
     bail!("the model returned no image: {}", why.join("; "))
 }
 
-fn download_responses_file(client: &ApiClient, file_name: &str) -> Result<Vec<Value>> {
+fn output_node(root: &Value) -> &Value {
+    root.pointer("/metadata/output")
+        .or_else(|| root.get("response"))
+        .or_else(|| root.get("output"))
+        .unwrap_or(root)
+}
+
+fn validate_responses_file_id(file_name: &str) -> Result<&str> {
     let id = file_name.trim().trim_start_matches('/');
     let id = id.strip_prefix("files/").unwrap_or(id);
     super::job::validate_short_id(id).context("unusable responsesFile name")?;
-    let reply = client.get(
-        &format!("/download/v1beta/files/{id}:download?alt=media"),
-        MAX_BATCH_RESPONSE_BYTES,
-    )?;
-    if !reply.is_ok() {
-        return Err(client.status_error("downloading batch results", &reply));
-    }
-    reply
-        .body
-        .lines()
-        .enumerate()
-        .filter(|(_, l)| !l.trim().is_empty())
-        .map(|(i, l)| {
-            serde_json::from_str(l.trim())
-                .with_context(|| format!("parsing batch output JSONL line {}", i + 1))
-        })
-        .collect()
-}
-
-fn extract_output_entries(root: &Value, client: Option<&ApiClient>) -> Result<BatchOutputEntries> {
-    let out = root
-        .pointer("/metadata/output")
-        .or_else(|| root.get("response"))
-        .or_else(|| root.get("output"))
-        .unwrap_or(root);
-    if let Some(arr) = out
-        .pointer("/inlinedResponses/inlinedResponses")
-        .and_then(|v| v.as_array())
-    {
-        return Ok(BatchOutputEntries::Inlined(arr.clone()));
-    }
-    if let Some(file_name) = out.get("responsesFile").and_then(|v| v.as_str()) {
-        let client = client.ok_or_else(|| anyhow!("API key required to download `{file_name}`"))?;
-        return Ok(BatchOutputEntries::FileLines(download_responses_file(
-            client, file_name,
-        )?));
-    }
-    bail!("batch output contained neither `inlinedResponses` nor `responsesFile`")
+    Ok(id)
 }
 
 fn match_item_index(
@@ -194,6 +164,155 @@ pub struct Sink<'a> {
     pub scrub: &'a dyn Fn(&str) -> String,
 }
 
+fn load_logged_keys(ledger: &Path, short_id: &str) -> Result<HashSet<String>> {
+    Ok(Ledger::load(ledger)?
+        .entries
+        .into_iter()
+        .filter(|e| e.batch.as_deref() == Some(short_id))
+        .filter_map(|e| e.item)
+        .collect())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_entry(
+    job: &mut BatchJobRecord,
+    spec: &ImageModelSpec,
+    entry: &Value,
+    pos: usize,
+    is_file_line: bool,
+    logged: &mut HashSet<String>,
+    handled: &mut [bool],
+    sink: &Sink<'_>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let Some(idx) = match_item_index(job, entry, pos, is_file_line) else {
+        return Ok(());
+    };
+    if std::mem::replace(&mut handled[idx], true) || job.items[idx].status == "ok" {
+        return Ok(());
+    }
+    let item = &job.items[idx];
+    let tag = item
+        .tag
+        .clone()
+        .or_else(|| job.tag.clone())
+        .unwrap_or_else(|| item.key.clone());
+    let row = LedgerEntry {
+        aspect_ratio: item.aspect_ratio.clone(),
+        image_size: item.image_size.clone(),
+        tag: Some(tag),
+        out_path: Some(item.out_path.display().to_string()),
+        batch: Some(job.short_id.clone()),
+        item: Some(item.key.clone()),
+        ..LedgerEntry::new(now, spec.id, "batch")
+    };
+
+    let failure = entry.get("error").filter(|v| !v.is_null());
+    let resp = entry.get("response").unwrap_or(entry);
+    let usage = resp
+        .get("usageMetadata")
+        .or_else(|| resp.get("usage_metadata"))
+        .map(UsageBreakdown::from_generate_content_usage)
+        .unwrap_or_default();
+    let (image, status) = match failure {
+        Some(err) => {
+            let msg = err
+                .get("message")
+                .and_then(|v| v.as_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| err.to_string());
+            let code = err
+                .get("code")
+                .and_then(|v| v.as_u64())
+                .and_then(|c| u16::try_from(c).ok())
+                .unwrap_or(500);
+            (Err(anyhow!(msg)), code)
+        }
+        None => (extract_image(resp), 200),
+    };
+    let est = if item.est_cost_usd > 0.0 {
+        item.est_cost_usd
+    } else {
+        estimate_cost_usd(spec, "batch", &item.image_size, 0)
+    };
+    let (cost, estimated) = match &image {
+        Ok(_) => cost_or_estimate(spec, "batch", &usage, est),
+        // A refusal is billed for whatever usage it reports, and nothing otherwise.
+        Err(_) => cost_or_estimate(spec, "batch", &usage, 0.0),
+    };
+    let problem = image
+        .as_ref()
+        .err()
+        .map(|e| (sink.scrub)(&format!("{e:#}")));
+
+    let key = item.key.clone();
+    if logged.insert(key.clone()) {
+        append_ledger_entry(
+            sink.ledger,
+            &LedgerEntry {
+                input_tokens: usage.input_tokens,
+                image_output_tokens: usage.image_output_tokens,
+                text_thought_tokens: usage.text_thought_tokens,
+                cost_usd: cost,
+                estimated: estimated && cost > 0.0,
+                http_status: status,
+                error: problem.clone().map(|p| p.chars().take(400).collect()),
+                ..row
+            },
+        )
+        .with_context(|| format!("item `{key}` is paid for; collect again once this works"))?;
+    }
+
+    let overwrite = job.overwrite;
+    let item = &mut job.items[idx];
+    item.cost_usd = cost;
+    item.input_tokens = usage.input_tokens;
+    item.image_output_tokens = usage.image_output_tokens;
+    item.text_thought_tokens = usage.text_thought_tokens;
+    match image {
+        Err(_) => {
+            item.status = "error".to_string();
+            item.error = problem;
+        }
+        Ok(raw) => match write_image(&raw, &item.out_path, overwrite) {
+            Ok(w) => {
+                item.status = "ok".to_string();
+                item.error = None;
+                item.saved_as = (w.path != item.out_path).then_some(w.path);
+            }
+            Err(e) => {
+                // Not an image: fetching the same bytes again will not help.
+                let hopeless = e.downcast_ref::<NotAnImage>().is_some();
+                item.status = if hopeless { "error" } else { "unsaved" }.to_string();
+                item.error = Some(format!("{e:#}"));
+                if item.saved_as.as_ref().is_none_or(|p| !p.exists()) {
+                    item.saved_as = rescue(sink.recovered, &item.out_path, &raw).ok();
+                }
+            }
+        },
+    }
+    save_job_atomic(sink.batches, job)
+}
+
+fn finalize_job(
+    job: &mut BatchJobRecord,
+    handled: &[bool],
+    batches: &Path,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    for (item, was_handled) in job.items.iter_mut().zip(handled) {
+        if !was_handled && item.status == "pending" {
+            item.status = "error".to_string();
+            item.error = Some("missing response in batch output".to_string());
+        }
+    }
+    if job.items.iter().all(|i| i.status != "unsaved") {
+        job.collected_at = Some(now);
+    }
+    job.updated_at = now;
+    save_job_atomic(batches, job)
+}
+
 /// Log and save every result. Safe to repeat: a billed item is logged once, a saved image is
 /// left alone, and an unsaved one is tried again. The record is saved after each item.
 pub fn apply_batch_results(
@@ -207,135 +326,22 @@ pub fn apply_batch_results(
         BatchOutputEntries::Inlined(v) => (v.as_slice(), false),
         BatchOutputEntries::FileLines(v) => (v.as_slice(), true),
     };
-    let mut logged: HashSet<String> = Ledger::load(sink.ledger)?
-        .entries
-        .into_iter()
-        .filter(|e| e.batch.as_deref() == Some(job.short_id.as_str()))
-        .filter_map(|e| e.item)
-        .collect();
+    let mut logged = load_logged_keys(sink.ledger, &job.short_id)?;
     let mut handled = vec![false; job.items.len()];
-
     for (pos, entry) in raw_list.iter().enumerate() {
-        let Some(idx) = match_item_index(job, entry, pos, is_file_line) else {
-            continue;
-        };
-        if std::mem::replace(&mut handled[idx], true) || job.items[idx].status == "ok" {
-            continue;
-        }
-        let item = &job.items[idx];
-        let tag = item
-            .tag
-            .clone()
-            .or_else(|| job.tag.clone())
-            .unwrap_or_else(|| item.key.clone());
-        let row = LedgerEntry {
-            aspect_ratio: item.aspect_ratio.clone(),
-            image_size: item.image_size.clone(),
-            tag: Some(tag),
-            out_path: Some(item.out_path.display().to_string()),
-            batch: Some(job.short_id.clone()),
-            item: Some(item.key.clone()),
-            ..LedgerEntry::new(now, spec.id, "batch")
-        };
-
-        let failure = entry.get("error").filter(|v| !v.is_null());
-        let resp = entry.get("response").unwrap_or(entry);
-        let usage = resp
-            .get("usageMetadata")
-            .or_else(|| resp.get("usage_metadata"))
-            .map(UsageBreakdown::from_generate_content_usage)
-            .unwrap_or_default();
-        let (image, status) = match failure {
-            Some(err) => {
-                let msg = err
-                    .get("message")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned)
-                    .unwrap_or_else(|| err.to_string());
-                let code = err
-                    .get("code")
-                    .and_then(|v| v.as_u64())
-                    .and_then(|c| u16::try_from(c).ok())
-                    .unwrap_or(500);
-                (Err(anyhow!(msg)), code)
-            }
-            None => (extract_image(resp), 200),
-        };
-        let est = if item.est_cost_usd > 0.0 {
-            item.est_cost_usd
-        } else {
-            estimate_cost_usd(spec, "batch", &item.image_size, 0)
-        };
-        let (cost, estimated) = match &image {
-            Ok(_) => cost_or_estimate(spec, "batch", &usage, est),
-            // A refusal is billed for whatever usage it reports, and nothing otherwise.
-            Err(_) => cost_or_estimate(spec, "batch", &usage, 0.0),
-        };
-        let problem = image
-            .as_ref()
-            .err()
-            .map(|e| (sink.scrub)(&format!("{e:#}")));
-
-        let key = item.key.clone();
-        if logged.insert(key.clone()) {
-            append_ledger_entry(
-                sink.ledger,
-                &LedgerEntry {
-                    input_tokens: usage.input_tokens,
-                    image_output_tokens: usage.image_output_tokens,
-                    text_thought_tokens: usage.text_thought_tokens,
-                    cost_usd: cost,
-                    estimated: estimated && cost > 0.0,
-                    http_status: status,
-                    error: problem.clone().map(|p| p.chars().take(400).collect()),
-                    ..row
-                },
-            )
-            .with_context(|| format!("item `{key}` is paid for; collect again once this works"))?;
-        }
-
-        let overwrite = job.overwrite;
-        let item = &mut job.items[idx];
-        item.cost_usd = cost;
-        item.input_tokens = usage.input_tokens;
-        item.image_output_tokens = usage.image_output_tokens;
-        item.text_thought_tokens = usage.text_thought_tokens;
-        match image {
-            Err(_) => {
-                item.status = "error".to_string();
-                item.error = problem;
-            }
-            Ok(raw) => match write_image(&raw, &item.out_path, overwrite) {
-                Ok(w) => {
-                    item.status = "ok".to_string();
-                    item.error = None;
-                    item.saved_as = (w.path != item.out_path).then_some(w.path);
-                }
-                Err(e) => {
-                    // Not an image: fetching the same bytes again will not help.
-                    let hopeless = e.downcast_ref::<NotAnImage>().is_some();
-                    item.status = if hopeless { "error" } else { "unsaved" }.to_string();
-                    item.error = Some(format!("{e:#}"));
-                    if item.saved_as.as_ref().is_none_or(|p| !p.exists()) {
-                        item.saved_as = rescue(sink.recovered, &item.out_path, &raw).ok();
-                    }
-                }
-            },
-        }
-        save_job_atomic(sink.batches, job)?;
+        apply_entry(
+            job,
+            spec,
+            entry,
+            pos,
+            is_file_line,
+            &mut logged,
+            &mut handled,
+            sink,
+            now,
+        )?;
     }
-
-    for (item, was_handled) in job.items.iter_mut().zip(handled) {
-        if !was_handled && item.status == "pending" {
-            item.status = "error".to_string();
-            item.error = Some("missing response in batch output".to_string());
-        }
-    }
-    if job.items.iter().all(|i| i.status != "unsaved") {
-        job.collected_at = Some(now);
-    }
-    job.updated_at = now;
-    save_job_atomic(sink.batches, job)
+    finalize_job(job, &handled, sink.batches, now)
 }
 
 fn summarize(ctx: &Ctx, job: &BatchJobRecord, already: bool) -> CollectSummary {
@@ -402,33 +408,77 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
     if !failed && !is_succeeded_state(&job.state) {
         return Ok(Collected::Pending(Box::new(job)));
     }
-    let entries = match extract_output_entries(&raw, Some(client)) {
-        Ok(e) => e,
-        Err(_) if failed => return Ok(Collected::Failed(Box::new(job))),
-        Err(e) => return Err(e),
-    };
-    // A batch cancelled partway may still hold images that finished first.
-    if failed
-        && let BatchOutputEntries::Inlined(v) | BatchOutputEntries::FileLines(v) = &entries
-        && v.is_empty()
-    {
-        return Ok(Collected::Failed(Box::new(job)));
-    }
-
+    let out = output_node(&raw);
     let spec = resolve_model(&job.model)?;
     let now = Utc::now();
-    apply_batch_results(
-        &mut job,
-        spec,
-        &entries,
-        &Sink {
-            ledger: &ctx.paths.ledger_file(),
-            recovered: &ctx.paths.recovered_dir(),
-            batches: &dir,
-            scrub: &|m| client.scrub(m),
-        },
-        now,
-    )?;
+    let scrub = |m: &str| client.scrub(m);
+    let sink = Sink {
+        ledger: &ctx.paths.ledger_file(),
+        recovered: &ctx.paths.recovered_dir(),
+        batches: &dir,
+        scrub: &scrub,
+    };
+
+    if let Some(arr) = out
+        .pointer("/inlinedResponses/inlinedResponses")
+        .and_then(|v| v.as_array())
+    {
+        // A batch cancelled partway may still hold images that finished first.
+        if failed && arr.is_empty() {
+            return Ok(Collected::Failed(Box::new(job)));
+        }
+        apply_batch_results(
+            &mut job,
+            spec,
+            &BatchOutputEntries::Inlined(arr.clone()),
+            &sink,
+            now,
+        )?;
+    } else if let Some(file_name) = out.get("responsesFile").and_then(|v| v.as_str()) {
+        let id = match validate_responses_file_id(file_name) {
+            Ok(id) => id,
+            Err(_) if failed => return Ok(Collected::Failed(Box::new(job))),
+            Err(e) => return Err(e),
+        };
+        let mut logged = load_logged_keys(sink.ledger, &job.short_id)?;
+        let mut handled = vec![false; job.items.len()];
+        let mut pos = 0usize;
+        let stream_res = client.get_lines(
+            &format!("/download/v1beta/files/{id}:download?alt=media"),
+            "downloading batch results",
+            |line_no, line| {
+                let entry: Value = serde_json::from_str(line)
+                    .with_context(|| format!("parsing batch output JSONL line {line_no}"))?;
+                apply_entry(
+                    &mut job,
+                    spec,
+                    &entry,
+                    pos,
+                    true,
+                    &mut logged,
+                    &mut handled,
+                    &sink,
+                    now,
+                )?;
+                pos += 1;
+                Ok(())
+            },
+        );
+        if let Err(e) = stream_res {
+            if failed && pos == 0 {
+                return Ok(Collected::Failed(Box::new(job)));
+            }
+            return Err(e);
+        }
+        if failed && pos == 0 {
+            return Ok(Collected::Failed(Box::new(job)));
+        }
+        finalize_job(&mut job, &handled, sink.batches, now)?;
+    } else if failed {
+        return Ok(Collected::Failed(Box::new(job)));
+    } else {
+        bail!("batch output contained neither `inlinedResponses` nor `responsesFile`");
+    }
     let _ = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
         s.last_api_call_at = Some(now);
     });

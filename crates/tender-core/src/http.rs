@@ -2,6 +2,7 @@
 //! stored or printed message, and says whether a failed request could have been billed.
 
 use anyhow::{Context, Result, anyhow, bail};
+use std::io::{BufRead, BufReader};
 use std::time::Duration;
 
 use crate::error::{Kind, coded};
@@ -218,7 +219,7 @@ impl ApiClient {
     }
 
     /// GET, following redirects itself so the key never reaches a host outside Google.
-    pub fn get(&self, path: &str, max: u64) -> Result<Reply> {
+    fn send_get(&self, path: &str) -> Result<ureq::http::Response<ureq::Body>> {
         let mut url = format!("{}{path}", self.root);
         for _ in 0..4 {
             let trusted = url.starts_with(&format!("{}/", self.root))
@@ -242,11 +243,55 @@ impl ApiClient {
                 url = next.to_string();
                 continue;
             }
-            return self
-                .reply(path, resp, max)
-                .map_err(|e| anyhow!(e.msg().to_string()));
+            return Ok(resp);
         }
         bail!("{path}: too many redirects")
+    }
+
+    /// GET, following redirects itself so the key never reaches a host outside Google.
+    pub fn get(&self, path: &str, max: u64) -> Result<Reply> {
+        let resp = self.send_get(path)?;
+        self.reply(path, resp, max)
+            .map_err(|e| anyhow!(e.msg().to_string()))
+    }
+
+    /// Stream a GET response line by line without buffering the whole body in memory.
+    pub fn get_lines(
+        &self,
+        path: &str,
+        what: &str,
+        mut on_line: impl FnMut(usize, &str) -> Result<()>,
+    ) -> Result<()> {
+        let mut resp = self.send_get(path)?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let reply = self
+                .reply(path, resp, MAX_CONTROL_RESPONSE_BYTES)
+                .map_err(|e| anyhow!(e.msg().to_string()))?;
+            return Err(self.status_error(what, &reply));
+        }
+        let mut reader = BufReader::new(resp.body_mut().as_reader());
+        let mut line = String::new();
+        let mut line_no = 0usize;
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).map_err(|e| {
+                anyhow!(
+                    "{}",
+                    self.scrub(&format!("{what}: reading the response: {e}"))
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            line_no += 1;
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            on_line(line_no, trimmed)?;
+        }
+        Ok(())
     }
 
     /// Upload through the Files API resumable protocol and return the `files/...` name.
@@ -379,5 +424,47 @@ mod tests {
                 .unwrap()
                 .ends_with(".googleapis.com")
         );
+    }
+
+    #[test]
+    fn get_lines_streams_past_default_body_limit() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Exceed ureq v3's 10 MiB default read_to_string() limit to prove streaming has no hidden cap.
+        let chunk = "a".repeat(1024 * 1024);
+        let chunk_srv = chunk.clone();
+        let handle = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = std::io::Read::read(&mut sock, &mut buf);
+            let lines = 12usize;
+            let body_len = lines * (chunk_srv.len() + 1) + 1;
+            write!(
+                sock,
+                "HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n\n"
+            )
+            .unwrap();
+            for _ in 0..lines {
+                sock.write_all(chunk_srv.as_bytes()).unwrap();
+                sock.write_all(b"\n").unwrap();
+            }
+        });
+
+        let client = ApiClient::loopback(&format!("http://127.0.0.1:{port}"), "k").unwrap();
+        let mut seen = Vec::new();
+        client
+            .get_lines("/stream", "test stream", |line_no, text| {
+                seen.push((line_no, text.len()));
+                Ok(())
+            })
+            .unwrap();
+        handle.join().unwrap();
+
+        assert_eq!(seen.len(), 12);
+        assert_eq!(seen[0], (2, 1024 * 1024));
+        assert_eq!(seen[11], (13, 1024 * 1024));
     }
 }
