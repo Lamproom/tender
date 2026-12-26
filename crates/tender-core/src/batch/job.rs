@@ -3,12 +3,13 @@
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use super::manifest::{BatchItemSpec, estimate_item};
 use crate::ledger::Activity;
 use crate::models::{ImageModelSpec, estimate_cost_usd, resolve_model};
-use crate::store::{FileLock, write_atomic};
+use crate::store::{FileLock, FileStamp, write_atomic};
 
 /// Written before the submit request goes out. A record still in this state was interrupted, or
 /// its answer was lost, and may have been bought.
@@ -233,18 +234,62 @@ pub fn is_locked(dir: &Path, short_id: &str) -> bool {
     )
 }
 
-/// `None` when there is no record. An unreadable record is an error, not a missing one.
+pub fn archive_dir(dir: &Path) -> PathBuf {
+    dir.join("archive")
+}
+
+/// Move a finalized or terminal batch record into `batches/archive/`.
+/// Leaves `<id>.lock` in place so concurrent `lock_job` callers never race on an unlinked inode.
+pub fn archive_job(dir: &Path, job: &BatchJobRecord) -> Result<()> {
+    validate_short_id(&job.short_id)?;
+    let arch = archive_dir(dir);
+    std::fs::create_dir_all(&arch).with_context(|| format!("creating {}", arch.display()))?;
+    let file = format!("{}.json", job.short_id);
+    let src = dir.join(&file);
+    let dst = arch.join(&file);
+    if src.exists() {
+        match std::fs::rename(&src, &dst) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                save_job_atomic(&arch, job)?;
+            }
+            // On Windows, rename fails with AlreadyExists when the destination exists.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                save_job_atomic(&arch, job)?;
+                match std::fs::remove_file(&src) {
+                    Ok(()) => {}
+                    Err(re) if re.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(re) => {
+                        return Err(re).with_context(|| format!("removing {}", src.display()));
+                    }
+                }
+            }
+            Err(e) => return Err(e).with_context(|| format!("archiving {}", src.display())),
+        }
+    } else {
+        save_job_atomic(&arch, job)?;
+    }
+    Ok(())
+}
+
+/// `None` when there is no record. Checks `dir/<id>.json`, then `dir/archive/<id>.json`.
+/// An unreadable record is an error, not a missing one.
 pub fn load_job(dir: &Path, id: &str) -> Result<Option<BatchJobRecord>> {
     let short_id = short_batch_id(id);
     validate_short_id(&short_id)?;
-    let path = dir.join(format!("{short_id}.json"));
-    match std::fs::read_to_string(&path) {
-        Ok(raw) => serde_json::from_str(&raw)
-            .map(Some)
-            .with_context(|| format!("parsing {}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    let file = format!("{short_id}.json");
+    for path in [dir.join(&file), archive_dir(dir).join(&file)] {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => {
+                return serde_json::from_str(&raw)
+                    .map(Some)
+                    .with_context(|| format!("parsing {}", path.display()));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        }
     }
+    Ok(None)
 }
 
 pub fn remove_job(dir: &Path, id: &str) -> Result<()> {
@@ -291,30 +336,111 @@ pub fn outstanding_jobs(dir: &Path) -> Vec<BatchJobRecord> {
         .collect()
 }
 
+fn tally_job(act: &mut Activity, job: &BatchJobRecord, now: DateTime<Utc>) {
+    if !job.is_outstanding() {
+        return;
+    }
+    act.reserved_usd += job.reserved_usd();
+    let age = now - job.created_at;
+    if is_succeeded_state(&job.state) {
+        act.batches_ready += 1;
+    } else if job.state == SUBMITTING {
+        if age < Duration::minutes(SUBMIT_MINUTES) {
+            act.batches_running += 1;
+        } else {
+            act.batches_unresolved += 1;
+        }
+    } else if age < Duration::hours(LIFETIME_HOURS) {
+        act.batches_running += 1;
+    } else {
+        act.batches_stale += 1;
+    }
+}
+
 pub fn count_batches(dir: &Path, now: DateTime<Utc>) -> Activity {
     let (jobs, bad) = load_all_jobs(dir);
     let mut act = Activity {
         batches_unreadable: bad.len(),
         ..Activity::default()
     };
-    for job in jobs.iter().filter(|j| j.is_outstanding()) {
-        act.reserved_usd += job.reserved_usd();
-        let age = now - job.created_at;
-        if is_succeeded_state(&job.state) {
-            act.batches_ready += 1;
-        } else if job.state == SUBMITTING {
-            if age < Duration::minutes(SUBMIT_MINUTES) {
-                act.batches_running += 1;
-            } else {
-                act.batches_unresolved += 1;
-            }
-        } else if age < Duration::hours(LIFETIME_HOURS) {
-            act.batches_running += 1;
-        } else {
-            act.batches_stale += 1;
-        }
+    for job in &jobs {
+        tally_job(&mut act, job, now);
     }
     act
+}
+
+#[derive(Debug, Clone)]
+enum CachedBatch {
+    Bad,
+    /// `None` caches terminal records so they are never re-opened or retained in memory.
+    Parsed(Option<Box<BatchJobRecord>>),
+}
+
+/// Caches `batches/*.json` keyed by file stamp; terminal records are cached as `None`.
+#[derive(Debug, Default)]
+pub struct BatchCache {
+    entries: HashMap<PathBuf, (FileStamp, CachedBatch)>,
+}
+
+impl BatchCache {
+    pub fn count(&mut self, dir: &Path, now: DateTime<Utc>) -> Activity {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            self.entries.clear();
+            return Activity::default();
+        };
+        let mut seen = HashSet::new();
+        let mut act = Activity::default();
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let hidden = entry.file_name().to_string_lossy().starts_with('.');
+            if hidden || p.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let meta = match std::fs::metadata(&p) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    act.batches_unreadable += 1;
+                    continue;
+                }
+            };
+            let stamp = FileStamp::from_meta(&meta);
+            let cached = match stamp {
+                Some(st) if self.entries.get(&p).is_some_and(|(cs, _)| *cs == st) => {
+                    seen.insert(p);
+                    continue;
+                }
+                _ => match std::fs::read_to_string(&p) {
+                    Ok(raw) => match serde_json::from_str::<BatchJobRecord>(&raw) {
+                        Ok(job) if job.is_outstanding() => CachedBatch::Parsed(Some(Box::new(job))),
+                        Ok(_) => CachedBatch::Parsed(None),
+                        Err(_) => CachedBatch::Bad,
+                    },
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => CachedBatch::Bad,
+                },
+            };
+            if let Some(st) = stamp {
+                seen.insert(p.clone());
+                self.entries.insert(p, (st, cached));
+            } else {
+                match cached {
+                    CachedBatch::Bad => act.batches_unreadable += 1,
+                    CachedBatch::Parsed(Some(ref job)) => tally_job(&mut act, job, now),
+                    CachedBatch::Parsed(None) => {}
+                }
+            }
+        }
+        self.entries.retain(|k, _| seen.contains(k));
+        for (_, cached) in self.entries.values() {
+            match cached {
+                CachedBatch::Bad => act.batches_unreadable += 1,
+                CachedBatch::Parsed(Some(job)) => tally_job(&mut act, job, now),
+                CachedBatch::Parsed(None) => {}
+            }
+        }
+        act
+    }
 }
 
 #[cfg(test)]
@@ -397,5 +523,63 @@ mod tests {
             assert!(validate_short_id(&short_batch_id(bad)).is_err(), "{bad}");
         }
         assert!(validate_short_id(&short_batch_id("batches/a9sgzmgi6")).is_ok());
+    }
+
+    #[test]
+    fn archive_moves_record_and_load_job_falls_back() {
+        let dir = TempDir::new("archive");
+        let d = dir.path();
+        let mut j = BatchJobRecord::sample("done1", "BATCH_STATE_SUCCEEDED");
+        j.collected_at = Some(Utc::now());
+        save_job_atomic(d, &j).unwrap();
+        let lock = lock_job(d, "done1").unwrap();
+        assert!(d.join("done1.lock").exists());
+        archive_job(d, &j).unwrap();
+        // Lock stays in place while held so concurrent callers share the same inode.
+        assert!(d.join("done1.lock").exists());
+        drop(lock);
+
+        assert!(!d.join("done1.json").exists());
+        assert!(archive_dir(d).join("done1.json").exists());
+        assert!(load_all_jobs(d).0.is_empty());
+        assert_eq!(load_job(d, "done1").unwrap().unwrap().short_id, "done1");
+
+        // Archiving again over an existing archived record succeeds cleanly.
+        save_job_atomic(d, &j).unwrap();
+        archive_job(d, &j).unwrap();
+        assert!(!d.join("done1.json").exists());
+        assert!(archive_dir(d).join("done1.json").exists());
+    }
+
+    #[test]
+    fn batch_cache_drops_terminal_records_and_tracks_open_changes() {
+        let dir = TempDir::new("batch-cache");
+        let d = dir.path();
+        let now = Utc::now();
+        let mut open = BatchJobRecord::sample("open1", "BATCH_STATE_RUNNING");
+        open.est_cost_usd = 1.5;
+        save_job_atomic(d, &open).unwrap();
+        let mut done = BatchJobRecord::sample("done1", "BATCH_STATE_SUCCEEDED");
+        done.collected_at = Some(now);
+        save_job_atomic(d, &done).unwrap();
+
+        let mut cache = BatchCache::default();
+        let a = cache.count(d, now);
+        assert_eq!(a.batches_running, 1);
+        assert!((a.reserved_usd - 1.5).abs() < 1e-9);
+        assert!(matches!(
+            cache.entries.get(&d.join("done1.json")),
+            Some((_, CachedBatch::Parsed(None)))
+        ));
+
+        // Transitioning an open batch to collected clears it from counts and caches None.
+        open.collected_at = Some(now);
+        save_job_atomic(d, &open).unwrap();
+        let a2 = cache.count(d, now);
+        assert_eq!(a2.batches_running, 0);
+        assert!(matches!(
+            cache.entries.get(&d.join("open1.json")),
+            Some((_, CachedBatch::Parsed(None)))
+        ));
     }
 }

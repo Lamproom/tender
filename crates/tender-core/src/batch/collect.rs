@@ -9,8 +9,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use super::job::{
-    BatchJobRecord, is_failed_like_state, is_succeeded_state, load_job, lock_job, save_job_atomic,
-    short_batch_id,
+    BatchJobRecord, archive_job, is_failed_like_state, is_succeeded_state, load_job, lock_job,
+    save_job_atomic, short_batch_id,
 };
 use super::remote::poll_locked;
 use crate::Ctx;
@@ -310,7 +310,11 @@ fn finalize_job(
         job.collected_at = Some(now);
     }
     job.updated_at = now;
-    save_job_atomic(batches, job)
+    save_job_atomic(batches, job)?;
+    if job.collected_at.is_some() {
+        let _ = archive_job(batches, job);
+    }
+    Ok(())
 }
 
 /// Log and save every result. Safe to repeat: a billed item is logged once, a saved image is
@@ -419,13 +423,21 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
         scrub: &scrub,
     };
 
+    let finish_failed = |job: BatchJobRecord| -> Collected {
+        if job.items.iter().all(|i| i.status != "unsaved") {
+            let _ = archive_job(&dir, &job);
+        }
+        notify_board_refresh(&ctx.paths);
+        Collected::Failed(Box::new(job))
+    };
+
     if let Some(arr) = out
         .pointer("/inlinedResponses/inlinedResponses")
         .and_then(|v| v.as_array())
     {
         // A batch cancelled partway may still hold images that finished first.
         if failed && arr.is_empty() {
-            return Ok(Collected::Failed(Box::new(job)));
+            return Ok(finish_failed(job));
         }
         apply_batch_results(
             &mut job,
@@ -437,7 +449,7 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
     } else if let Some(file_name) = out.get("responsesFile").and_then(|v| v.as_str()) {
         let id = match validate_responses_file_id(file_name) {
             Ok(id) => id,
-            Err(_) if failed => return Ok(Collected::Failed(Box::new(job))),
+            Err(_) if failed => return Ok(finish_failed(job)),
             Err(e) => return Err(e),
         };
         let mut logged = load_logged_keys(sink.ledger, &job.short_id)?;
@@ -466,16 +478,16 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
         );
         if let Err(e) = stream_res {
             if failed && pos == 0 {
-                return Ok(Collected::Failed(Box::new(job)));
+                return Ok(finish_failed(job));
             }
             return Err(e);
         }
         if failed && pos == 0 {
-            return Ok(Collected::Failed(Box::new(job)));
+            return Ok(finish_failed(job));
         }
         finalize_job(&mut job, &handled, sink.batches, now)?;
     } else if failed {
-        return Ok(Collected::Failed(Box::new(job)));
+        return Ok(finish_failed(job));
     } else {
         bail!("batch output contained neither `inlinedResponses` nor `responsesFile`");
     }

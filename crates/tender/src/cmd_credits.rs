@@ -167,6 +167,7 @@ fn read(rest: &[String]) -> Result<i32> {
     }
 
     let mut failed = 0;
+    let mut pending: Vec<(String, Reading, DateTime<Utc>)> = Vec::new();
     // Sign-in readers need no broker grant, so they are read here even with --if-granted.
     for (key, _) in targets.iter().filter(|(_, h)| *h == Access::Login) {
         if !suno::signed_in(&ctx.paths) {
@@ -180,7 +181,7 @@ fn read(rest: &[String]) -> Result<i32> {
         }
         let now = Utc::now();
         match suno::Endpoints::from_env().and_then(|ep| suno::read(&ctx.paths, &ep, now)) {
-            Ok(reading) => record(&ctx, key, reading, quiet, now)?,
+            Ok(reading) => pending.push((key.clone(), reading, now)),
             Err(e) => {
                 note!("{key}: {e:#}");
                 failed += 1;
@@ -218,9 +219,11 @@ fn read(rest: &[String]) -> Result<i32> {
             keys.retain(|e| live.iter().any(|n| n == e));
         }
         if chosen.is_empty() {
+            record_batch(&ctx, pending, quiet)?;
             return Ok(i32::from(failed > 0));
         }
         if !keys.is_empty() {
+            record_batch(&ctx, std::mem::take(&mut pending), quiet)?;
             let mut args = vec!["credits".to_string(), "read".to_string()];
             args.extend(chosen);
             if quiet {
@@ -248,22 +251,44 @@ fn read(rest: &[String]) -> Result<i32> {
         let c = service(&ctx, key)?;
         let now = Utc::now();
         match read_live(c.reader(key), now) {
-            Ok(reading) => record(&ctx, key, reading, quiet, now)?,
+            Ok(reading) => pending.push((key.clone(), reading, now)),
             Err(e) => {
                 note!("{key}: {e:#}");
                 failed += 1;
             }
         }
     }
+    record_batch(&ctx, pending, quiet)?;
     Ok(i32::from(failed > 0))
 }
 
-fn record(ctx: &Ctx, key: &str, reading: Reading, quiet: bool, now: DateTime<Utc>) -> Result<()> {
-    let (_, refill) = CreditsState::update(&ctx.paths.credits_file(), |s| s.record(key, reading))?;
+fn record_batch(
+    ctx: &Ctx,
+    batch: Vec<(String, Reading, DateTime<Utc>)>,
+    quiet: bool,
+) -> Result<()> {
+    if batch.is_empty() {
+        return Ok(());
+    }
+    let (_, results) = CreditsState::update(&ctx.paths.credits_file(), |s| {
+        batch
+            .into_iter()
+            .map(|(key, reading, now)| {
+                let refilled = s.record(&key, reading).is_some();
+                (key, refilled, now)
+            })
+            .collect::<Vec<_>>()
+    })?;
     if !quiet {
-        print_reading(ctx, key, refill.is_some(), now);
+        for (key, refilled, now) in results {
+            print_reading(ctx, &key, refilled, now);
+        }
     }
     Ok(())
+}
+
+fn record(ctx: &Ctx, key: &str, reading: Reading, quiet: bool, now: DateTime<Utc>) -> Result<()> {
+    record_batch(ctx, vec![(key.to_string(), reading, now)], quiet)
 }
 
 /// The service behind `tender credits login|logout <key>`: only sign-in readers have one.

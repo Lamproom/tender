@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 use super::job::{
-    BatchJobItem, BatchJobRecord, BatchStats, DISCARDED, INTENT_PREFIX, SUBMITTING,
+    BatchJobItem, BatchJobRecord, BatchStats, DISCARDED, INTENT_PREFIX, SUBMITTING, archive_job,
     is_failed_like_state, is_locked, is_terminal_state, load_all_jobs, load_job, lock_job,
     normalize_batch_name, remove_job, save_job_atomic, short_batch_id, validate_short_id,
 };
@@ -370,17 +370,26 @@ pub(super) fn poll_locked(
 }
 
 pub fn poll_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<BatchJobRecord> {
-    let _lock = lock_job(&ctx.paths.batches_dir(), id)?;
-    poll_locked(ctx, client, id).map(|(job, _)| job)
+    let dir = ctx.paths.batches_dir();
+    let _lock = lock_job(&dir, id)?;
+    let (job, _) = poll_locked(ctx, client, id)?;
+    if !job.is_outstanding() && job.items.iter().all(|i| i.status != "unsaved") {
+        let _ = archive_job(&dir, &job);
+    }
+    Ok(job)
 }
 
 /// Ask the API to cancel, then report what it says happened. A batch that finished first keeps
 /// its images.
 pub fn cancel_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<BatchJobRecord> {
+    let dir = ctx.paths.batches_dir();
     let short_id = short_batch_id(id);
-    let _lock = lock_job(&ctx.paths.batches_dir(), &short_id)?;
+    let _lock = lock_job(&dir, &short_id)?;
     let (before, _) = poll_locked(ctx, client, &short_id)?;
     if is_terminal_state(&before.state) {
+        if !before.is_outstanding() && before.items.iter().all(|i| i.status != "unsaved") {
+            let _ = archive_job(&dir, &before);
+        }
         return Ok(before);
     }
     let reply = client
@@ -401,6 +410,9 @@ pub fn cancel_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<BatchJobR
         if is_terminal_state(&job.state) {
             break;
         }
+    }
+    if !job.is_outstanding() && job.items.iter().all(|i| i.status != "unsaved") {
+        let _ = archive_job(&dir, &job);
     }
     Ok(job)
 }
@@ -493,6 +505,7 @@ pub fn discard(ctx: &Ctx, id: &str, force: bool) -> Result<BatchJobRecord> {
     job.state = DISCARDED.to_string();
     job.updated_at = Utc::now();
     save_job_atomic(&dir, &job)?;
+    let _ = archive_job(&dir, &job);
     notify_board_refresh(&ctx.paths);
     Ok(job)
 }

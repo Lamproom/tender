@@ -1,17 +1,19 @@
 //! Local Antigravity transcript scanner for the hidden 5-hour Nano Banana image bucket.
 
 use chrono::{DateTime, Duration, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::HashMap;
+use serde::de::{self, IgnoredAny, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::File;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Instant, SystemTime};
 
 use crate::Ctx;
 use crate::config::{CapSource, DEFAULT_ANTIGRAVITY_CAP};
 use crate::ledger::State;
+use crate::store::FileStamp;
 
 /// Minimum images in a 429 window before tender will learn a cap from it.
 pub const MIN_LEARNABLE_CAP: u32 = 5;
@@ -79,12 +81,74 @@ impl AntigravityStatus {
     }
 }
 
+const HEAD_BYTES: usize = 64;
+const TRANSCRIPT_REL: &str = ".system_generated/logs/transcript.jsonl";
+
+#[derive(Debug, Clone, Copy)]
+struct OpenCall {
+    at: DateTime<Utc>,
+    left: usize,
+    mixed: bool,
+}
+
+#[derive(Debug, Clone)]
+struct CachedTranscript {
+    stamp: FileStamp,
+    offset: u64,
+    head: Vec<u8>,
+    open: Option<OpenCall>,
+    events: Vec<ImageEvent>,
+}
+
 #[derive(Debug, Default)]
 pub struct TranscriptScanner {
-    cache: HashMap<PathBuf, (SystemTime, u64, Vec<ImageEvent>)>,
+    cache: HashMap<PathBuf, CachedTranscript>,
+    pending_sessions: HashMap<PathBuf, Instant>,
+    sweep_interval: Option<std::time::Duration>,
+    last_full_sweep: Option<Instant>,
+    last_brains: Option<Vec<PathBuf>>,
 }
 
 impl TranscriptScanner {
+    /// When set, `scan_events` only re-stats cached active transcripts and newly noted
+    /// session directories between full `brain/` directory sweeps.
+    pub fn set_sweep_interval(&mut self, interval: Option<std::time::Duration>) {
+        self.sweep_interval = interval;
+    }
+
+    pub fn note_session_dir(&mut self, session_dir: PathBuf) {
+        self.pending_sessions.insert(session_dir, Instant::now());
+    }
+
+    pub fn force_full_sweep(&mut self) {
+        self.last_full_sweep = None;
+    }
+
+    /// Parent `.system_generated/logs` directories of the most recently modified cached transcripts.
+    pub fn active_log_dirs(&self, max: usize) -> Vec<PathBuf> {
+        let mut items: Vec<(SystemTime, &Path)> = self
+            .cache
+            .iter()
+            .map(|(p, c)| (c.stamp.mtime, p.as_path()))
+            .collect();
+        items.sort_unstable_by_key(|(mt, _)| std::cmp::Reverse(*mt));
+        items
+            .into_iter()
+            .filter_map(|(_, p)| p.parent().map(Path::to_path_buf))
+            .take(max)
+            .collect()
+    }
+
+    fn refresh_transcript(&mut self, path: &Path, stamp: FileStamp) {
+        if self.cache.get(path).is_some_and(|c| c.stamp == stamp) {
+            return;
+        }
+        let mut entry = self.cache.remove(path);
+        if let Some(updated) = parse_transcript_incremental(path, entry.take()) {
+            self.cache.insert(path.to_path_buf(), updated);
+        }
+    }
+
     pub fn scan_events(
         &mut self,
         brain_dirs: &[PathBuf],
@@ -96,46 +160,113 @@ impl TranscriptScanner {
         let cutoff = now - lookback;
         let mut all_events = Vec::new();
         let mut scanned_files = 0usize;
-        let mut seen_paths = Vec::new();
 
-        for brain in brain_dirs {
-            let Ok(entries) = std::fs::read_dir(brain) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let transcript = entry.path().join(".system_generated/logs/transcript.jsonl");
+        let full_sweep_due = match self.sweep_interval {
+            None => true,
+            Some(interval) => {
+                self.last_full_sweep.is_none_or(|t| t.elapsed() >= interval)
+                    || self.last_brains.as_deref() != Some(brain_dirs)
+            }
+        };
+
+        if full_sweep_due {
+            let mut seen_paths = HashSet::new();
+            for brain in brain_dirs {
+                let Ok(entries) = std::fs::read_dir(brain) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let transcript = entry.path().join(TRANSCRIPT_REL);
+                    let Ok(meta) = std::fs::metadata(&transcript) else {
+                        continue;
+                    };
+                    if !meta.is_file() {
+                        continue;
+                    }
+                    let Some(stamp) = FileStamp::from_meta(&meta) else {
+                        continue;
+                    };
+                    let mtime_utc: DateTime<Utc> = stamp.mtime.into();
+                    if mtime_utc < cutoff {
+                        continue;
+                    }
+                    scanned_files += 1;
+                    seen_paths.insert(transcript.clone());
+                    self.pending_sessions.remove(&entry.path());
+                    self.refresh_transcript(&transcript, stamp);
+                    if let Some(cached) = self.cache.get(&transcript) {
+                        all_events.extend(cached.events.iter().cloned());
+                    }
+                }
+            }
+            self.cache.retain(|k, _| seen_paths.contains(k));
+            if let Some(interval) = self.sweep_interval {
+                self.pending_sessions
+                    .retain(|_, added| added.elapsed() < interval);
+            } else {
+                self.pending_sessions.clear();
+            }
+            self.last_full_sweep = Some(Instant::now());
+            self.last_brains = Some(brain_dirs.to_vec());
+        } else {
+            let interval = self.sweep_interval.unwrap_or_default();
+            let cached_paths: Vec<PathBuf> = self.cache.keys().cloned().collect();
+            let mut seen_paths = HashSet::with_capacity(cached_paths.len());
+            for transcript in cached_paths {
                 let Ok(meta) = std::fs::metadata(&transcript) else {
+                    self.cache.remove(&transcript);
                     continue;
                 };
                 if !meta.is_file() {
+                    self.cache.remove(&transcript);
                     continue;
                 }
-                let Ok(mtime) = meta.modified() else {
+                let Some(stamp) = FileStamp::from_meta(&meta) else {
+                    self.cache.remove(&transcript);
                     continue;
                 };
-                let mtime_utc: DateTime<Utc> = mtime.into();
+                let mtime_utc: DateTime<Utc> = stamp.mtime.into();
                 if mtime_utc < cutoff {
+                    self.cache.remove(&transcript);
                     continue;
                 }
-                let len = meta.len();
                 scanned_files += 1;
-                seen_paths.push(transcript.clone());
-
-                let cached_hit = self
-                    .cache
-                    .get(&transcript)
-                    .is_some_and(|(cm, cl, _)| *cm == mtime && *cl == len);
-                if !cached_hit {
-                    let parsed = parse_transcript(&transcript);
-                    self.cache.insert(transcript.clone(), (mtime, len, parsed));
+                seen_paths.insert(transcript.clone());
+                self.refresh_transcript(&transcript, stamp);
+                if let Some(cached) = self.cache.get(&transcript) {
+                    all_events.extend(cached.events.iter().cloned());
                 }
-                if let Some((_, _, evs)) = self.cache.get(&transcript) {
-                    all_events.extend(evs.iter().cloned());
+            }
+            let pending: Vec<(PathBuf, Instant)> = self
+                .pending_sessions
+                .iter()
+                .map(|(p, t)| (p.clone(), *t))
+                .collect();
+            for (session_dir, added) in pending {
+                let transcript = session_dir.join(TRANSCRIPT_REL);
+                if let Ok(meta) = std::fs::metadata(&transcript)
+                    && meta.is_file()
+                    && let Some(stamp) = FileStamp::from_meta(&meta)
+                {
+                    let mtime_utc: DateTime<Utc> = stamp.mtime.into();
+                    if mtime_utc >= cutoff {
+                        self.pending_sessions.remove(&session_dir);
+                        if seen_paths.insert(transcript.clone()) {
+                            scanned_files += 1;
+                            self.refresh_transcript(&transcript, stamp);
+                            if let Some(cached) = self.cache.get(&transcript) {
+                                all_events.extend(cached.events.iter().cloned());
+                            }
+                        }
+                        continue;
+                    }
+                }
+                if added.elapsed() >= interval {
+                    self.pending_sessions.remove(&session_dir);
                 }
             }
         }
 
-        self.cache.retain(|k, _| seen_paths.contains(k));
         (all_events, scanned_files)
     }
 
@@ -182,26 +313,163 @@ fn extract_embedded_json_string(haystack: &str, key: &str) -> Option<String> {
     None
 }
 
-/// How many `generate_image` calls a line makes, and whether it makes any other call.
-fn image_calls(line: &str, val: &Value) -> (usize, bool) {
-    if val.get("type").and_then(|v| v.as_str()) != Some("PLANNER_RESPONSE") {
-        return (0, false);
+/// Deserialize an optional JSON string, skipping non-string values instead of failing the line.
+fn opt_str<'de, D>(de: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptStr;
+
+    impl<'de> Visitor<'de> for OptStr {
+        type Value = Option<String>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a string or ignored JSON value")
+        }
+
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+            Ok(Some(v.to_string()))
+        }
+
+        fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+            Ok(Some(v))
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
     }
-    if let Some(arr) = val.get("tool_calls").and_then(|v| v.as_array()) {
+
+    de.deserialize_any(OptStr)
+}
+
+#[derive(Deserialize)]
+struct ToolCall {
+    #[serde(default, deserialize_with = "opt_str")]
+    name: Option<String>,
+}
+
+fn opt_tool_calls<'de, D>(de: D) -> Result<Option<Vec<ToolCall>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct OptCalls;
+
+    impl<'de> Visitor<'de> for OptCalls {
+        type Value = Option<Vec<ToolCall>>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("a tool_calls array or ignored JSON value")
+        }
+
+        fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            let mut out = Vec::new();
+            while let Some(item) = seq.next_element::<ToolCall>()? {
+                out.push(item);
+            }
+            Ok(Some(out))
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+    }
+
+    de.deserialize_any(OptCalls)
+}
+
+#[derive(Deserialize)]
+struct TranscriptLine {
+    #[serde(rename = "type", default, deserialize_with = "opt_str")]
+    kind: Option<String>,
+    #[serde(default, deserialize_with = "opt_str")]
+    status: Option<String>,
+    #[serde(default, deserialize_with = "opt_str")]
+    created_at: Option<String>,
+    #[serde(default, deserialize_with = "opt_tool_calls")]
+    tool_calls: Option<Vec<ToolCall>>,
+    #[serde(default, deserialize_with = "opt_str")]
+    content: Option<String>,
+    #[serde(default, deserialize_with = "opt_str")]
+    error: Option<String>,
+}
+
+/// How many `generate_image` calls a line makes, and whether it makes any other call.
+fn image_calls(line: &str, entry: &TranscriptLine) -> (usize, bool) {
+    if let Some(arr) = &entry.tool_calls {
         let n = arr
             .iter()
-            .filter(|tc| tc.get("name").and_then(|n| n.as_str()) == Some("generate_image"))
+            .filter(|tc| tc.name.as_deref() == Some("generate_image"))
             .count();
         return (n, n < arr.len());
     }
     (usize::from(line.contains("\"generate_image\"")), false)
 }
 
-fn quota_event(at: DateTime<Utc>, line: &str, val: &Value) -> Option<ImageEvent> {
-    let blob = val
-        .get("error")
-        .and_then(|v| v.as_str())
-        .or_else(|| val.get("content").and_then(|v| v.as_str()))
+fn quota_event(at: DateTime<Utc>, line: &str, entry: &TranscriptLine) -> Option<ImageEvent> {
+    let blob = entry
+        .error
+        .as_deref()
+        .or(entry.content.as_deref())
         .unwrap_or(line);
     if !blob.contains("QUOTA_EXHAUSTED") {
         return None;
@@ -217,79 +485,136 @@ fn quota_event(at: DateTime<Utc>, line: &str, val: &Value) -> Option<ImageEvent>
     })
 }
 
+fn parse_transcript_line(line: &str, open: &mut Option<OpenCall>, events: &mut Vec<ImageEvent>) {
+    if open.is_none() && !line.contains("\"generate_image\"") {
+        return;
+    }
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let Ok(entry) = serde_json::from_str::<TranscriptLine>(trimmed) else {
+        return;
+    };
+    if entry.kind.as_deref() == Some("PLANNER_RESPONSE") {
+        let (calls, mixed) = image_calls(trimmed, &entry);
+        *open = entry
+            .created_at
+            .as_deref()
+            .and_then(parse_rfc3339_utc)
+            .filter(|_| calls > 0)
+            .map(|at| OpenCall {
+                at,
+                left: calls,
+                mixed,
+            });
+        return;
+    }
+    let Some(call) = open.as_mut() else {
+        return;
+    };
+    match entry.status.as_deref() {
+        Some("ERROR") => {
+            call.left -= 1;
+            events.extend(quota_event(call.at, trimmed, &entry));
+        }
+        Some("DONE") => {
+            let image = !call.mixed
+                || entry
+                    .content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Generated image"));
+            if image {
+                call.left -= 1;
+                events.push(ImageEvent::Generated { at: call.at });
+            }
+        }
+        Some("INVALID") => call.left -= 1,
+        _ => {}
+    }
+    if call.left == 0 {
+        *open = None;
+    }
+}
+
 /// A planner line makes one or more calls; their results follow it, one `GENERIC` line each,
 /// up to the next planner line. Only a result that is `DONE` used quota.
 pub fn parse_transcript_str(raw: &str) -> Vec<ImageEvent> {
     let mut events = Vec::new();
-    // (when the calls were made, results still expected, other tools called alongside)
-    let mut open: Option<(DateTime<Utc>, usize, bool)> = None;
-    for line in raw.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(val) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        if val.get("type").and_then(|v| v.as_str()) == Some("PLANNER_RESPONSE") {
-            let (calls, mixed) = image_calls(line, &val);
-            open = val
-                .get("created_at")
-                .and_then(|v| v.as_str())
-                .and_then(parse_rfc3339_utc)
-                .filter(|_| calls > 0)
-                .map(|at| (at, calls, mixed));
-            continue;
-        }
-        let Some((at, left, mixed)) = &mut open else {
-            continue;
-        };
-        if *left == 0 {
-            continue;
-        }
-        match val.get("status").and_then(|v| v.as_str()) {
-            Some("ERROR") => {
-                *left -= 1;
-                events.extend(quota_event(*at, line, &val));
-            }
-            Some("DONE") => {
-                let image = !*mixed
-                    || val
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|c| c.contains("Generated image"));
-                if image {
-                    *left -= 1;
-                    events.push(ImageEvent::Generated { at: *at });
-                }
-            }
-            Some("INVALID") => *left -= 1,
-            _ => {}
-        }
+    let mut open = None;
+    for line in raw.lines() {
+        parse_transcript_line(line, &mut open, &mut events);
     }
     events
 }
 
-fn parse_transcript(path: &Path) -> Vec<ImageEvent> {
-    let Ok(file) = File::open(path) else {
-        return Vec::new();
+fn parse_transcript_incremental(
+    path: &Path,
+    prior: Option<CachedTranscript>,
+) -> Option<CachedTranscript> {
+    let mut file = File::open(path).ok()?;
+    let stamp = FileStamp::from_meta(&file.metadata().ok()?)?;
+    let mut state = match prior {
+        Some(prev)
+            if prev.stamp.same_file(&stamp)
+                && stamp.len >= prev.offset
+                && stamp.len >= prev.head.len() as u64 =>
+        {
+            let head_ok = if prev.head.is_empty() {
+                true
+            } else {
+                let mut prefix = [0u8; HEAD_BYTES];
+                let n = prev.head.len();
+                file.seek(SeekFrom::Start(0)).is_ok()
+                    && file.read_exact(&mut prefix[..n]).is_ok()
+                    && prefix[..n] == prev.head[..]
+            };
+            if head_ok {
+                CachedTranscript { stamp, ..prev }
+            } else {
+                CachedTranscript {
+                    stamp,
+                    offset: 0,
+                    head: Vec::new(),
+                    open: None,
+                    events: Vec::new(),
+                }
+            }
+        }
+        _ => CachedTranscript {
+            stamp,
+            offset: 0,
+            head: Vec::new(),
+            open: None,
+            events: Vec::new(),
+        },
     };
+
+    if file.seek(SeekFrom::Start(state.offset)).is_err() {
+        return None;
+    }
     let mut reader = BufReader::new(file);
-    let mut content = String::new();
     let mut line = String::new();
     loop {
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => break,
-            Ok(_) => {
-                if line.contains("\"generate_image\"")
-                    || line.contains("QUOTA_EXHAUSTED")
-                    || line.contains("\"PLANNER_RESPONSE\"")
-                    || line.contains("\"GENERIC\"")
-                {
-                    content.push_str(&line);
+            Ok(n) => {
+                // Do not advance past an incomplete trailing line without a newline.
+                if !line.ends_with('\n') {
+                    break;
                 }
+                if state.offset == state.head.len() as u64 && state.head.len() < HEAD_BYTES {
+                    let take = (HEAD_BYTES - state.head.len()).min(line.len());
+                    state.head.extend_from_slice(&line.as_bytes()[..take]);
+                }
+                state.offset += n as u64;
+                parse_transcript_line(&line, &mut state.open, &mut state.events);
             }
             Err(_) => break,
         }
     }
-    parse_transcript_str(&content)
+    Some(state)
 }
 
 fn chain_windows(
@@ -527,11 +852,20 @@ pub fn scan_and_sync(
     state: &mut State,
     now: DateTime<Utc>,
 ) -> AntigravityStatus {
-    let (events, scanned_files) = scanner.scan_events(
-        &ctx.paths.brain_dirs(&ctx.cfg.antigravity_brain_dirs),
-        now,
-        ctx.cfg.antigravity_window_hours,
-    );
+    let brain_dirs = ctx.paths.brain_dirs(&ctx.cfg.antigravity_brain_dirs);
+    scan_and_sync_dirs(ctx, &brain_dirs, scanner, state, now)
+}
+
+/// Same as [`scan_and_sync`], using caller-supplied (e.g. cached) Antigravity brain directories.
+pub fn scan_and_sync_dirs(
+    ctx: &Ctx,
+    brain_dirs: &[PathBuf],
+    scanner: &mut TranscriptScanner,
+    state: &mut State,
+    now: DateTime<Utc>,
+) -> AntigravityStatus {
+    let (events, scanned_files) =
+        scanner.scan_events(brain_dirs, now, ctx.cfg.antigravity_window_hours);
     let new_learned = learn_cap(
         &events,
         ctx.cfg.antigravity_window_hours,
@@ -840,5 +1174,98 @@ mod tests {
         assert_eq!(l2.cap, 210);
         assert!(l2.confirmed);
         assert_eq!(l2.last_429_reset_at, Some(reset));
+    }
+
+    #[test]
+    fn incremental_scanner_handles_append_partial_lines_truncation_and_fast_skip() {
+        let dir = crate::testing::TempDir::new("scan-inc");
+        let logs = dir.path().join("s1/.system_generated/logs");
+        std::fs::create_dir_all(&logs).unwrap();
+        let p = logs.join("transcript.jsonl");
+        let t0 = "2026-12-26T12:00:00Z";
+        let now = parse_rfc3339_utc("2026-12-26T12:10:00Z").unwrap();
+        let call = format!(
+            "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{t0}\",\"tool_calls\":[{{\"name\":\"generate_image\"}}]}}\n"
+        );
+        let done = "{\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":\"ok\"}\n";
+        let noise = "not valid json and no tool call\n";
+        let other_planner = "{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"2026-12-26T12:01:00Z\",\"tool_calls\":[{\"name\":\"read_file\"}]}\n";
+
+        // Start with noise, one complete call+done, and a partial trailing line without newline.
+        let mut raw = format!("{noise}{call}{done}{call}");
+        raw.push_str("{\"type\":\"GENERIC\",\"status\":\"DO");
+        std::fs::write(&p, &raw).unwrap();
+
+        let mut scanner = TranscriptScanner::default();
+        let st = scanner.scan(&[dir.path().to_path_buf()], now, 5, 107);
+        assert_eq!(st.used, 1, "incomplete trailing line must not be parsed");
+        let first_offset = scanner.cache.get(&p).unwrap().offset;
+        assert_eq!(
+            first_offset,
+            (noise.len() + call.len() + done.len() + call.len()) as u64
+        );
+
+        // Complete the trailing line and verify the open call carried across the incremental read.
+        raw.push_str("NE\",\"content\":\"ok\"}\n");
+        std::fs::write(&p, &raw).unwrap();
+        let st = scanner.scan(&[dir.path().to_path_buf()], now, 5, 107);
+        assert_eq!(st.used, 2);
+
+        // A non-generate_image PLANNER_RESPONSE closes an open image call, and a later DONE is ignored.
+        raw.push_str(&call);
+        raw.push_str(other_planner);
+        raw.push_str(done);
+        std::fs::write(&p, &raw).unwrap();
+        let st = scanner.scan(&[dir.path().to_path_buf()], now, 5, 107);
+        assert_eq!(st.used, 2);
+
+        // Truncating the file resets incremental state instead of keeping stale events.
+        let shorter = format!("{call}{done}");
+        std::fs::write(&p, &shorter).unwrap();
+        let st = scanner.scan(&[dir.path().to_path_buf()], now, 5, 107);
+        assert_eq!(st.used, 1);
+
+        // Non-string content/error fields do not abort parsing of a valid GENERIC result.
+        let non_str = format!(
+            "{call}{{\"type\":\"GENERIC\",\"status\":\"DONE\",\"content\":{{\"ok\":true}}}}\n"
+        );
+        assert_eq!(parse_transcript_str(&non_str).len(), 1);
+    }
+
+    #[test]
+    fn fast_sweep_tracks_noted_session_dirs_between_full_sweeps() {
+        let dir = crate::testing::TempDir::new("scan-fast");
+        let now = Utc::now();
+        let ts = now.to_rfc3339();
+        let write_session = |name: &str| {
+            let session = dir.path().join(name);
+            let logs = session.join(".system_generated/logs");
+            std::fs::create_dir_all(&logs).unwrap();
+            let line = format!(
+                "{{\"type\":\"PLANNER_RESPONSE\",\"created_at\":\"{ts}\",\"tool_calls\":[{{\"name\":\"generate_image\"}}]}}\n{{\"type\":\"GENERIC\",\"status\":\"DONE\"}}\n"
+            );
+            std::fs::write(logs.join("transcript.jsonl"), line).unwrap();
+            session
+        };
+        write_session("a");
+        let mut scanner = TranscriptScanner::default();
+        scanner.set_sweep_interval(Some(std::time::Duration::from_secs(300)));
+        assert_eq!(
+            scanner.scan(&[dir.path().to_path_buf()], now, 5, 107).used,
+            1
+        );
+
+        let b = write_session("b");
+        // Without notification or sweep, the fast path does not discover `b`.
+        assert_eq!(
+            scanner.scan(&[dir.path().to_path_buf()], now, 5, 107).used,
+            1
+        );
+        // Once notified, `b` is picked up immediately without a full sweep.
+        scanner.note_session_dir(b);
+        assert_eq!(
+            scanner.scan(&[dir.path().to_path_buf()], now, 5, 107).used,
+            2
+        );
     }
 }

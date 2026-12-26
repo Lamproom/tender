@@ -184,11 +184,15 @@ pub fn run() -> i32 {
                 Some("overview") | None => (Tab::Overview, None),
                 Some(service) => (Tab::Overview, Some(service.to_string())),
             };
+            let loop_board = board.clone();
+            boot::run_loop(rx, (), move |msg| loop_board.handle(msg));
             board.shoot(out, tab, detail, app.clone());
             return;
         }
 
-        let drawers = boot::join_drawers("tender", &tx, || Msg::OtherDrawerOpened);
+        let drawers =
+            boot::join_drawers_when("tender", board.open_flag(), &tx, || Msg::OtherDrawerOpened);
+        board.enable_idle_exit(app);
         if let Some(server) = server {
             let tx = tx.clone();
             server.serve(move |c: ControlMsg| tx.send_blocking(c.into_msg()).is_ok());

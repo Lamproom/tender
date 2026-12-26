@@ -123,12 +123,32 @@ impl CreditsState {
             let drop = svc.refills.len().saturating_sub(MAX_REFILLS);
             svc.refills.drain(..drop);
         }
+        let n = svc.readings.len();
+        if n >= 2
+            && reading.at >= svc.readings[n - 1].at
+            && same_reading_values(&svc.readings[n - 2], &reading)
+            && same_reading_values(&svc.readings[n - 1], &reading)
+        {
+            // Keep both endpoints of a flat run so charts stay exact without truncating history.
+            svc.readings[n - 1].at = reading.at;
+            return refill;
+        }
         svc.readings.push(reading);
         svc.readings.sort_by_key(|r| r.at);
         let drop = svc.readings.len().saturating_sub(MAX_READINGS);
         svc.readings.drain(..drop);
         refill
     }
+}
+
+fn same_reading_values(a: &Reading, b: &Reading) -> bool {
+    a.source == b.source
+        && a.left == b.left
+        && a.limit == b.limit
+        && a.dl_left == b.dl_left
+        && a.dl_limit == b.dl_limit
+        && a.next_reset == b.next_reset
+        && a.plan == b.plan
 }
 
 fn refilled_between(p: &Reading, r: &Reading) -> bool {
@@ -1194,5 +1214,34 @@ mod tests {
         assert_eq!(format_wait(20 * 86_400 + 5), "20d");
         assert_eq!(format_wait(5 * 3600 + 1), "5h");
         assert_eq!(format_wait(10), "1m");
+    }
+
+    #[test]
+    fn flat_runs_collapse_to_two_endpoints_and_changes_are_kept() {
+        let mut s = CreditsState::default();
+        let mk = |at: &str, left: u64, plan: Option<&str>| Reading {
+            at: t(at),
+            source: Source::Live,
+            left,
+            limit: Some(10_000),
+            dl_left: Some(60),
+            dl_limit: Some(60),
+            next_reset: Some(t("2027-01-13T00:00:00Z")),
+            plan: plan.map(str::to_string),
+        };
+        s.record("suno", mk("2026-12-20T00:00:00Z", 9000, Some("premier")));
+        s.record("suno", mk("2026-12-20T00:15:00Z", 9000, Some("premier")));
+        s.record("suno", mk("2026-12-20T00:30:00Z", 9000, Some("premier")));
+        s.record("suno", mk("2026-12-21T00:00:00Z", 9000, Some("premier")));
+        let rs = &s.services["suno"].readings;
+        assert_eq!(rs.len(), 2);
+        assert_eq!(rs[0].at, t("2026-12-20T00:00:00Z"));
+        assert_eq!(rs[1].at, t("2026-12-21T00:00:00Z"));
+
+        // Any changed value starts a new segment instead of collapsing.
+        s.record("suno", mk("2026-12-21T01:00:00Z", 9000, Some("pro")));
+        assert_eq!(s.services["suno"].readings.len(), 3);
+        s.record("suno", mk("2026-12-21T02:00:00Z", 8900, Some("pro")));
+        assert_eq!(s.services["suno"].readings.len(), 4);
     }
 }

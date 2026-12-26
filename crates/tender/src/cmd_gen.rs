@@ -9,7 +9,7 @@ use tender_core::guard::{check, scan_antigravity_now};
 use tender_core::http::ApiClient;
 
 use crate::args::{Spec, usage};
-use crate::broker::run_with_broker;
+use crate::broker::{is_wrapped, run_with_broker};
 use crate::out::{note, say, say_json};
 
 const SPEC: Spec = Spec {
@@ -87,7 +87,9 @@ pub fn run(rest: &[String]) -> Result<i32> {
         overwrite: a.flag("--overwrite"),
     };
     let (spec, est) = validate(&req)?;
-    check(&ctx, &purchase(&req, est))?;
+    if dry_run || !is_wrapped() {
+        check(&ctx, &purchase(&req, est))?;
+    }
 
     if dry_run {
         let ultra_guard = ultra_note(&ctx, allow_paid);

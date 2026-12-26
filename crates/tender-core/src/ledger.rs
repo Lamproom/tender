@@ -4,14 +4,14 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Local, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use crate::Ctx;
 use crate::antigravity::LearnedCap;
 use crate::config::{CloudCreditConfig, Config, MAX_DEPOSIT_USD};
 use crate::credits::{add_months, around_at, date_in, occurrence_at, shift_month};
-use crate::store::{FileLock, unique_suffix, write_atomic};
+use crate::store::{FileLock, FileStamp, unique_suffix, write_atomic};
 
 /// One Google Cloud / Developer Program credit grant that burns ahead of Prepay cash.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -281,6 +281,128 @@ impl Ledger {
         f.write_all(clean.as_bytes())?;
         f.sync_data()?;
         Ok(Some((kept, led.bad_lines.len())))
+    }
+}
+
+const LEDGER_HEAD_BYTES: usize = 64;
+
+/// Incremental tail cache for `ledger.jsonl`. Only advances its committed offset past
+/// complete newline-terminated lines, while still surfacing an unterminated trailing line.
+#[derive(Debug, Default)]
+pub struct LedgerCache {
+    stamp: Option<FileStamp>,
+    offset: u64,
+    line_no: usize,
+    committed_entries: usize,
+    committed_bad: usize,
+    head: Vec<u8>,
+    ledger: Ledger,
+}
+
+impl LedgerCache {
+    fn reset(&mut self) {
+        self.stamp = None;
+        self.offset = 0;
+        self.line_no = 0;
+        self.committed_entries = 0;
+        self.committed_bad = 0;
+        self.head.clear();
+        self.ledger.entries.clear();
+        self.ledger.bad_lines.clear();
+    }
+
+    pub fn load(&mut self, path: &Path) -> Result<&Ledger> {
+        let disk_stamp = match std::fs::metadata(path) {
+            Ok(meta) => FileStamp::from_meta(&meta),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.reset();
+                return Ok(&self.ledger);
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        if let Some(st) = disk_stamp
+            && self.stamp == Some(st)
+        {
+            return Ok(&self.ledger);
+        }
+
+        let mut f = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.reset();
+                return Ok(&self.ledger);
+            }
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        f.lock_shared()
+            .with_context(|| format!("reading {}", path.display()))?;
+        let stamp = f.metadata().ok().as_ref().and_then(FileStamp::from_meta);
+        if let Some(st) = stamp
+            && self.stamp == Some(st)
+        {
+            return Ok(&self.ledger);
+        }
+
+        let mut can_tail = matches!(
+            (self.stamp, stamp),
+            (Some(prev), Some(cur))
+                if prev.same_file(&cur)
+                    && cur.len >= self.offset
+                    && cur.len >= self.head.len() as u64
+        );
+        if can_tail && !self.head.is_empty() {
+            let mut prefix = [0u8; LEDGER_HEAD_BYTES];
+            let n = self.head.len();
+            if f.seek(SeekFrom::Start(0)).is_err()
+                || f.read_exact(&mut prefix[..n]).is_err()
+                || prefix[..n] != self.head[..]
+            {
+                can_tail = false;
+            }
+        }
+        if !can_tail {
+            self.reset();
+        } else {
+            self.ledger.entries.truncate(self.committed_entries);
+            self.ledger.bad_lines.truncate(self.committed_bad);
+        }
+
+        f.seek(SeekFrom::Start(self.offset))
+            .with_context(|| format!("reading {}", path.display()))?;
+        let mut reader = BufReader::new(f);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            let n = reader
+                .read_until(b'\n', &mut buf)
+                .with_context(|| format!("reading {}", path.display()))?;
+            if n == 0 {
+                break;
+            }
+            let complete = buf.last() == Some(&b'\n');
+            let text = String::from_utf8_lossy(&buf);
+            let trimmed = text.trim();
+            if complete {
+                if self.offset == self.head.len() as u64 && self.head.len() < LEDGER_HEAD_BYTES {
+                    let take = (LEDGER_HEAD_BYTES - self.head.len()).min(buf.len());
+                    self.head.extend_from_slice(&buf[..take]);
+                }
+                self.offset += n as u64;
+                self.line_no += 1;
+                if !trimmed.is_empty() && !parse_ledger_line(trimmed, &mut self.ledger.entries) {
+                    self.ledger.bad_lines.push(self.line_no);
+                }
+                self.committed_entries = self.ledger.entries.len();
+                self.committed_bad = self.ledger.bad_lines.len();
+            } else {
+                if !trimmed.is_empty() && !parse_ledger_line(trimmed, &mut self.ledger.entries) {
+                    self.ledger.bad_lines.push(self.line_no + 1);
+                }
+                break;
+            }
+        }
+        self.stamp = stamp;
+        Ok(&self.ledger)
     }
 }
 
@@ -1264,5 +1386,55 @@ mod tests {
             ts("2026-12-20T12:00:00Z")
         ));
         assert_eq!(s_since.cloud_credits.len(), 3);
+    }
+
+    #[test]
+    fn ledger_cache_tails_appends_handles_partial_line_and_resets_on_truncate_or_replace() {
+        let dir = TempDir::new("ledger-cache");
+        let path = dir.path().join("ledger.jsonl");
+        let mut cache = LedgerCache::default();
+
+        assert!(cache.load(&path).unwrap().entries.is_empty());
+
+        append_ledger_entry(&path, &row(1.0)).unwrap();
+        assert_eq!(cache.load(&path).unwrap().entries.len(), 1);
+        let off1 = cache.offset;
+        assert!(off1 > 0);
+
+        // Append second row: committed offset advances without losing first row.
+        append_ledger_entry(&path, &row(2.0)).unwrap();
+        let led = cache.load(&path).unwrap();
+        assert_eq!(led.entries.len(), 2);
+        assert!(cache.offset > off1);
+
+        // Append an unterminated torn line: surfaced as bad_lines without advancing offset.
+        let committed = cache.offset;
+        let mut raw = std::fs::read_to_string(&path).unwrap();
+        raw.push_str("{\"ts\":\"2026-12-26");
+        std::fs::write(&path, &raw).unwrap();
+        let led = cache.load(&path).unwrap();
+        assert_eq!(led.entries.len(), 2);
+        assert_eq!(led.bad_lines, vec![3]);
+        assert_eq!(cache.offset, committed);
+
+        // Appending via append_ledger_entry closes the torn line and logs row 3.
+        append_ledger_entry(&path, &row(3.0)).unwrap();
+        let led = cache.load(&path).unwrap();
+        assert_eq!(led.entries.len(), 3);
+        assert_eq!(led.bad_lines, vec![3]);
+        assert!(cache.offset > committed);
+
+        // Repair shrinks the file: cache resets and drops bad_lines.
+        Ledger::repair(&path).unwrap().unwrap();
+        let led = cache.load(&path).unwrap();
+        assert_eq!(led.entries.len(), 3);
+        assert!(led.bad_lines.is_empty());
+
+        // Atomic replacement (new inode) resets cleanly.
+        let replacement = format!("{}\n", serde_json::to_string(&row(9.0)).unwrap());
+        write_atomic(&path, replacement.as_bytes()).unwrap();
+        let led = cache.load(&path).unwrap();
+        assert_eq!(led.entries.len(), 1);
+        assert!((led.entries[0].cost_usd - 9.0).abs() < 1e-9);
     }
 }

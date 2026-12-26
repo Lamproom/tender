@@ -7,6 +7,53 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Lightweight metadata fingerprint for cache validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub mtime: SystemTime,
+    pub len: u64,
+    #[cfg(unix)]
+    pub file_id: (u64, u64),
+}
+
+impl FileStamp {
+    pub fn from_meta(meta: &std::fs::Metadata) -> Option<Self> {
+        let mtime = meta.modified().ok()?;
+        let len = meta.len();
+        #[cfg(unix)]
+        let file_id = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Some(Self {
+            mtime,
+            len,
+            #[cfg(unix)]
+            file_id,
+        })
+    }
+
+    pub fn of(path: &Path) -> std::io::Result<Option<Self>> {
+        match std::fs::metadata(path) {
+            Ok(meta) => Ok(Self::from_meta(&meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn same_file(&self, other: &Self) -> bool {
+        #[cfg(unix)]
+        {
+            self.file_id == other.file_id
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = other;
+            true
+        }
+    }
+}
+
 /// A suffix no other process or thread will pick at the same time.
 pub fn unique_suffix() -> String {
     static SEQ: AtomicU64 = AtomicU64::new(0);

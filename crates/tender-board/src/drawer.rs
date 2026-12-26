@@ -14,9 +14,10 @@ use gtk::{gdk, glib};
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::mpsc::{self, Sender as StdSender};
 use std::time::Duration;
-use tender_core::Ctx;
-use tender_core::antigravity::TranscriptScanner;
 use tender_core::config::{Config, NotifyMode};
 use tender_core::credits::{Access, access, outages};
 use tender_core::lamp::{
@@ -25,7 +26,7 @@ use tender_core::lamp::{
 use tender_core::ledger::LedgerEntry;
 use tender_core::models::resolve_model;
 use tender_core::paths::Paths;
-use tender_core::snapshot::Snapshot;
+use tender_core::snapshot::{Snapshot, SnapshotCache};
 
 const DRAWER_MAX_HEIGHT: f64 = 0.80;
 const DRAWER_GAP: f64 = 8.0;
@@ -34,12 +35,42 @@ const LEDGER_ROWS: usize = 12;
 /// Tender's own widgets; the rest is the look every drawer shares.
 const APP_CSS: &str = include_str!("style.css");
 
+pub struct LoadedMsg {
+    seq: u64,
+    force: bool,
+    restyle: bool,
+    now: chrono::DateTime<Utc>,
+    result: Result<(Config, Snapshot), String>,
+}
+
 pub enum Msg {
     OtherDrawerOpened,
     Control { cmd: String, anchor: Option<Anchor> },
     Refresh,
     Restyle,
+    Loaded(Box<LoadedMsg>),
     Notice(String, bool),
+}
+
+struct LoadReq {
+    seq: u64,
+    force: bool,
+    restyle: bool,
+}
+
+#[derive(Clone, PartialEq)]
+enum ShownPayload {
+    Ok(Box<(Config, Snapshot)>),
+    Err(String),
+}
+
+#[derive(Clone, PartialEq)]
+struct ShownState {
+    tab: Tab,
+    detail: Option<String>,
+    filter: Option<String>,
+    minute: i64,
+    payload: ShownPayload,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,8 +95,13 @@ pub struct Board {
     paths: Paths,
     cfg: RefCell<Config>,
     /// What is on screen, so a refresh that changes nothing leaves the widgets alone.
-    shown: RefCell<Option<String>>,
-    scanner: RefCell<TranscriptScanner>,
+    shown: RefCell<Option<ShownState>>,
+    /// Most recent snapshot received from the loader thread (cleared while hidden).
+    last_loaded: RefCell<Option<(chrono::DateTime<Utc>, Result<(Config, Snapshot), String>)>>,
+    load_tx: StdSender<LoadReq>,
+    next_seq: Cell<u64>,
+    applied_seq: Cell<u64>,
+    restyle_pending: Cell<bool>,
     tab: Cell<Tab>,
     tabs: Tabs<Tab>,
     /// The credit service whose detail view is open, over the current tab.
@@ -218,13 +254,50 @@ impl Board {
         look::install(d.window(), "tender", APP_CSS, Some(paths.style_file()));
         look::set_font(cfg.theme_sync.font.as_deref());
 
+        let (load_tx, load_rx) = mpsc::channel::<LoadReq>();
+        let worker_paths = paths.clone();
+        let worker_tx = tx.clone();
+        std::thread::Builder::new()
+            .name("tender-snap".into())
+            .spawn(move || {
+                let mut cache = SnapshotCache::new();
+                while let Ok(mut req) = load_rx.recv() {
+                    while let Ok(newer) = load_rx.try_recv() {
+                        req = LoadReq {
+                            seq: newer.seq,
+                            force: req.force || newer.force,
+                            restyle: req.restyle || newer.restyle,
+                        };
+                    }
+                    let now = Utc::now();
+                    let result = cache.load(&worker_paths, now).map_err(|e| format!("{e:#}"));
+                    if worker_tx
+                        .send_blocking(Msg::Loaded(Box::new(LoadedMsg {
+                            seq: req.seq,
+                            force: req.force,
+                            restyle: req.restyle,
+                            now,
+                            result,
+                        })))
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+            .expect("spawning snapshot worker");
+
         let board = Rc::new(Self {
             d,
             tx,
             paths,
             cfg: RefCell::new(cfg),
             shown: RefCell::new(None),
-            scanner: RefCell::new(TranscriptScanner::default()),
+            last_loaded: RefCell::new(None),
+            load_tx,
+            next_seq: Cell::new(0),
+            applied_seq: Cell::new(0),
+            restyle_pending: Cell::new(false),
             tab: Cell::new(Tab::Overview),
             tabs,
             detail: RefCell::new(None),
@@ -243,14 +316,23 @@ impl Board {
 
     fn connect(self: &Rc<Self>) {
         // Times on screen count down, and the 5h window and the API hold expire on their own.
+        // File watches push instant updates, so the open-drawer ticker only needs a slow cadence.
         if !self.shooting.get() {
             let w = Rc::downgrade(self);
-            self.d.every(Duration::from_secs(2), move || {
+            self.d.every(Duration::from_secs(15), move || {
                 if let Some(b) = w.upgrade() {
-                    b.render();
+                    b.request_load(false, false);
                 }
             });
         }
+        let w = Rc::downgrade(self);
+        self.d.on_hidden(move || {
+            if let Some(b) = w.upgrade() {
+                widgets::clear(&b.content);
+                b.shown.take();
+                b.last_loaded.take();
+            }
+        });
         let w = Rc::downgrade(self);
         self.tabs.connect_selected(move |tab| {
             if let Some(d) = w.upgrade() {
@@ -414,15 +496,36 @@ impl Board {
             },
             Msg::Refresh => {
                 if self.d.is_open() {
-                    self.render();
+                    self.request_load(false, false);
                 }
             }
             Msg::Restyle => {
-                let cfg = Config::load(&self.paths.config_file()).unwrap_or_default();
-                look::set_font(cfg.theme_sync.font.as_deref());
                 if self.d.is_open() {
-                    self.reload();
+                    self.request_load(true, true);
+                } else {
+                    self.restyle_pending.set(true);
                 }
+            }
+            Msg::Loaded(loaded) => {
+                let LoadedMsg {
+                    seq,
+                    force,
+                    restyle,
+                    now,
+                    result,
+                } = *loaded;
+                if restyle && let Ok((cfg, _)) = &result {
+                    look::set_font(cfg.theme_sync.font.as_deref());
+                }
+                if !self.d.is_open() || seq < self.applied_seq.get() {
+                    return;
+                }
+                self.applied_seq.set(seq);
+                if force {
+                    self.shown.take();
+                }
+                self.last_loaded.replace(Some((now, result)));
+                self.render_cached();
             }
             Msg::Notice(text, is_bad) => {
                 let tone = if is_bad { Tone::Error } else { Tone::Info };
@@ -431,8 +534,28 @@ impl Board {
         }
     }
 
+    pub fn open_flag(&self) -> Arc<AtomicBool> {
+        self.d.open_flag()
+    }
+
+    pub fn enable_idle_exit(&self, app: &gtk::Application) {
+        self.d
+            .enable_idle_exit(app, Duration::from_secs(600), || true);
+    }
+
+    fn request_load(&self, force: bool, restyle: bool) {
+        let seq = self.next_seq.get().wrapping_add(1);
+        self.next_seq.set(seq);
+        let _ = self.load_tx.send(LoadReq {
+            seq,
+            force,
+            restyle,
+        });
+    }
+
     fn open(self: &Rc<Self>, anchor: Option<Anchor>) {
-        self.d.open(anchor, |_| self.render());
+        let restyle = self.restyle_pending.take();
+        self.d.open(anchor, |_| self.request_load(restyle, restyle));
     }
 
     fn hide(&self, why: Close) {
@@ -448,13 +571,13 @@ impl Board {
         let had_detail = self.detail.take().is_some();
         if tab != self.tab.get() || had_detail {
             self.tab.set(tab);
-            self.render();
+            self.render_cached();
         }
     }
 
     fn close_detail(self: &Rc<Self>) {
         if self.detail.take().is_some() {
-            self.render();
+            self.render_cached();
         }
     }
 
@@ -475,7 +598,7 @@ impl Board {
             if let Some(d) = w.upgrade() {
                 d.later(move |d| {
                     d.detail.replace(Some(key));
-                    d.render();
+                    d.render_cached();
                 });
             }
         })
@@ -496,28 +619,23 @@ impl Board {
         });
     }
 
-    /// Rebuild even if nothing changed.
-    fn reload(self: &Rc<Self>) {
-        self.shown.take();
-        self.render();
-    }
-
-    pub fn render(self: &Rc<Self>) {
-        let now = Utc::now();
-        let loaded = Ctx::from_env().and_then(|ctx| {
-            let snap = Snapshot::load(&ctx, &mut self.scanner.borrow_mut(), now)?;
-            Ok((ctx, snap))
-        });
+    fn render_cached(self: &Rc<Self>) {
+        let Some((now, loaded)) = self.last_loaded.borrow().clone() else {
+            return;
+        };
         let cur_tab = self.tab.get();
+        let detail = self.detail.borrow().clone();
+        let filter = self.filter.borrow().clone();
         // Everything drawn comes from these, and times are drawn to the minute.
-        let extra = format!("{:?} {:?}", self.detail.borrow(), self.filter.borrow());
-        let view = match &loaded {
-            Ok((ctx, snap)) => format!(
-                "{cur_tab:?} {extra} {} {:?} {snap:?}",
-                now.timestamp() / 60,
-                ctx.cfg
-            ),
-            Err(e) => format!("{cur_tab:?} {extra} {e:#}"),
+        let view = ShownState {
+            tab: cur_tab,
+            detail: detail.clone(),
+            filter,
+            minute: now.timestamp() / 60,
+            payload: match &loaded {
+                Ok((cfg, snap)) => ShownPayload::Ok(Box::new((cfg.clone(), snap.clone()))),
+                Err(e) => ShownPayload::Err(e.clone()),
+            },
         };
         if self.shown.borrow().as_ref() == Some(&view) {
             return;
@@ -525,7 +643,7 @@ impl Board {
         self.shown.replace(Some(view));
 
         self.tabs.select(cur_tab);
-        let in_detail = self.detail.borrow().is_some();
+        let in_detail = detail.is_some();
         self.actions
             .set_visible(cur_tab == Tab::Overview && !in_detail);
         self.footer.set_hints(if in_detail {
@@ -545,15 +663,15 @@ impl Board {
         });
         widgets::clear(&self.content);
         match loaded {
-            Ok((ctx, snap)) => {
-                self.render_snapshot(&ctx.cfg, &snap, now);
-                self.cfg.replace(ctx.cfg);
+            Ok((cfg, snap)) => {
+                self.render_snapshot(&cfg, &snap, now);
+                self.cfg.replace(cfg);
             }
             Err(e) => {
                 self.update_header(Level::Error.class(), "CAN'T READ STATE", &self.cfg.borrow());
                 self.content.append(&wrapped(
                     &format!(
-                        "{e:#}. Paid calls are refused until this is fixed. Run `tender doctor`."
+                        "{e}. Paid calls are refused until this is fixed. Run `tender doctor`."
                     ),
                     &["banner", "stop"],
                     None,
@@ -949,7 +1067,7 @@ impl Board {
                         let id = id.clone();
                         d.later(move |d| {
                             d.filter.replace(id);
-                            d.render();
+                            d.render_cached();
                         });
                     }
                 });

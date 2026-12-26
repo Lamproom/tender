@@ -146,7 +146,9 @@ fn submit(rest: &[String]) -> Result<i32> {
     )?;
     let overwrite = a.flag("--overwrite");
     let (spec, buy) = validate(&items, model, overwrite, allow_paid || dry_run)?;
-    check(&ctx, &buy)?;
+    if dry_run || !is_wrapped() {
+        check(&ctx, &buy)?;
+    }
     let est = buy.est_usd;
 
     if dry_run {
