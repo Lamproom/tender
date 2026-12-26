@@ -1,3 +1,5 @@
 /target
 *.tmp
 .DS_Store
+/.yard-cargo
+/.yard-out
