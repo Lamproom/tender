@@ -43,8 +43,8 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 
 [[package]]
 name = "bar-anchor"
-version = "0.14.0"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.14.0#255b40a5ed78b810422296ddbfe7aed5f030a126"
+version = "0.15.7"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.15.7#f695bdf63b0e17f4b96894be66d87f0ae7336c80"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -411,7 +411,7 @@ dependencies = [
  "gobject-sys",
  "libc",
  "system-deps 9.0.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1142,7 +1142,7 @@ checksum = "adb6935a6f5c20170eeceb1a3835a49e12e19d792f6dd344ccc76a985ca5a6ca"
 
 [[package]]
 name = "tender"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -1155,7 +1155,7 @@ dependencies = [
 
 [[package]]
 name = "tender-board"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1169,7 +1169,7 @@ dependencies = [
 
 [[package]]
 name = "tender-core"
-version = "0.7.0"
+version = "0.7.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
