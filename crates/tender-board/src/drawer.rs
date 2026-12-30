@@ -21,7 +21,7 @@ use std::time::Duration;
 use tender_core::config::{Config, NotifyMode};
 use tender_core::credits::{Access, access, outages};
 use tender_core::lamp::{
-    Lamp, Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, fuel, outage_line,
+    Level, SPARK, batch_line, format_duration_hm, format_local_hhmm, fuel, outage_line,
 };
 use tender_core::ledger::LedgerEntry;
 use tender_core::models::resolve_model;
@@ -31,6 +31,9 @@ use tender_core::snapshot::{Snapshot, SnapshotCache};
 const DRAWER_MAX_HEIGHT: f64 = 0.80;
 const DRAWER_GAP: f64 = 8.0;
 const LEDGER_ROWS: usize = 12;
+const LOCKED_CHIP: &str = "API LOCKED";
+/// How long a first opening waits for its content before showing without it.
+const FIRST_LOAD_WAIT: Duration = Duration::from_millis(100);
 
 /// Tender's own widgets; the rest is the look every drawer shares.
 const APP_CSS: &str = include_str!("style.css");
@@ -96,12 +99,14 @@ pub struct Board {
     cfg: RefCell<Config>,
     /// What is on screen, so a refresh that changes nothing leaves the widgets alone.
     shown: RefCell<Option<ShownState>>,
-    /// Most recent snapshot received from the loader thread (cleared while hidden).
+    /// Most recent snapshot received from the loader thread (kept while hidden).
     last_loaded: RefCell<Option<(chrono::DateTime<Utc>, Result<(Config, Snapshot), String>)>>,
     load_tx: StdSender<LoadReq>,
     next_seq: Cell<u64>,
     applied_seq: Cell<u64>,
     restyle_pending: Cell<bool>,
+    /// Where to open once the first snapshot is in.
+    opening: RefCell<Option<Option<Anchor>>>,
     tab: Cell<Tab>,
     tabs: Tabs<Tab>,
     /// The credit service whose detail view is open, over the current tab.
@@ -223,7 +228,6 @@ impl Board {
         let lock_button = gtk::Button::with_label("Lock API");
         let body = gtk::Box::new(gtk::Orientation::Vertical, 10);
         body.append(&content);
-        body.append(&actions);
         scroll.set_child(Some(&body));
 
         let footer = Footer::new();
@@ -234,6 +238,8 @@ impl Board {
         panel.append(notice.widget());
         panel.append(tabs.widget());
         panel.append(&scroll);
+        // Below the scrolled part, so the kill switch is always in reach.
+        panel.append(&actions);
         panel.append(footer.widget());
 
         let width = cfg.bar.drawer_width.max(368);
@@ -298,6 +304,7 @@ impl Board {
             next_seq: Cell::new(0),
             applied_seq: Cell::new(0),
             restyle_pending: Cell::new(false),
+            opening: RefCell::new(None),
             tab: Cell::new(Tab::Overview),
             tabs,
             detail: RefCell::new(None),
@@ -328,9 +335,9 @@ impl Board {
         let w = Rc::downgrade(self);
         self.d.on_hidden(move || {
             if let Some(b) = w.upgrade() {
+                // The last snapshot stays, so the next opening has something to draw at once.
                 widgets::clear(&b.content);
                 b.shown.take();
-                b.last_loaded.take();
             }
         });
         let w = Rc::downgrade(self);
@@ -517,7 +524,8 @@ impl Board {
                 if restyle && let Ok((cfg, _)) = &result {
                     look::set_font(cfg.theme_sync.font.as_deref());
                 }
-                if !self.d.is_open() || seq < self.applied_seq.get() {
+                let opening = self.opening.borrow().is_some();
+                if !(self.d.is_open() || opening) || seq < self.applied_seq.get() {
                     return;
                 }
                 self.applied_seq.set(seq);
@@ -525,7 +533,11 @@ impl Board {
                     self.shown.take();
                 }
                 self.last_loaded.replace(Some((now, result)));
-                self.render_cached();
+                if opening {
+                    self.finish_opening();
+                } else {
+                    self.render_cached();
+                }
             }
             Msg::Notice(text, is_bad) => {
                 let tone = if is_bad { Tone::Error } else { Tone::Info };
@@ -553,12 +565,43 @@ impl Board {
         });
     }
 
+    /// The window maps right after its content is drawn, so draw the last snapshot and refresh it
+    /// behind. The first opening has none: it waits a moment for one instead of growing on screen.
     fn open(self: &Rc<Self>, anchor: Option<Anchor>) {
         let restyle = self.restyle_pending.take();
-        self.d.open(anchor, |_| self.request_load(restyle, restyle));
+        self.request_load(restyle, restyle);
+        if self.last_loaded.borrow().is_some() || self.d.is_open() {
+            self.open_now(anchor);
+            return;
+        }
+        self.opening.replace(Some(anchor));
+        let w = Rc::downgrade(self);
+        glib::timeout_add_local_once(FIRST_LOAD_WAIT, move || {
+            if let Some(b) = w.upgrade() {
+                b.finish_opening();
+            }
+        });
+    }
+
+    /// Open if an opening is still waiting for its first snapshot.
+    fn finish_opening(self: &Rc<Self>) {
+        let waiting = self.opening.take();
+        if let Some(anchor) = waiting {
+            self.open_now(anchor);
+        }
+    }
+
+    fn open_now(self: &Rc<Self>, anchor: Option<Anchor>) {
+        self.d.open(anchor, |_| {
+            if let Some((at, _)) = self.last_loaded.borrow_mut().as_mut() {
+                *at = Utc::now();
+            }
+            self.render_cached();
+        });
     }
 
     fn hide(&self, why: Close) {
+        self.opening.take();
         self.d.close(why);
     }
 
@@ -656,7 +699,7 @@ impl Board {
         } else {
             &[
                 ("1-3", "tabs"),
-                ("r", "read balances"),
+                ("r", "read"),
                 ("l", "lock"),
                 ("Esc", "close"),
             ]
@@ -686,30 +729,36 @@ impl Board {
         let chip = match level {
             Level::Error => "NEEDS FIXING",
             Level::ApiCritical => "API CAP WARNING",
-            _ if wallet.api_locked => "API LOCKED",
+            _ if wallet.api_locked => LOCKED_CHIP,
             Level::ApiActive => "PAID API ACTIVE",
             Level::CreditsOut => "CREDITS OUT",
             Level::CreditsWait => "CREDITS EMPTY",
             Level::Ready => "CREDITS READY",
             Level::Spent => "ALL SPENT",
-            Level::Locked => "API LOCKED",
+            Level::Locked => LOCKED_CHIP,
             Level::Cooldown => "ON RESET",
             Level::Low => "LOW QUOTA",
             Level::Ok => "INCLUDED 5H",
             Level::Idle => "IDLE",
         };
-        self.update_header(&Lamp::build(snap, cfg, now).class, chip, cfg);
+        // The color belongs to the words: a locked chip is never green or amber.
+        let class = if chip == LOCKED_CHIP {
+            Level::Locked.class()
+        } else {
+            level.class()
+        };
+        self.update_header(class, chip, cfg);
         self.lock_button.set_label(if wallet.api_locked {
             "Unlock API"
         } else {
             "Lock API"
         });
         self.lock_button.remove_css_class("violet");
-        self.lock_button.remove_css_class("caution");
+        self.lock_button.remove_css_class("burn");
         if wallet.api_locked {
             self.lock_button.add_css_class("violet");
         } else if wallet.api_active {
-            self.lock_button.add_css_class("caution");
+            self.lock_button.add_css_class("burn");
         }
         let detail = self.detail.borrow().clone();
         if let Some(key) = detail {
@@ -769,13 +818,13 @@ impl Board {
         }
         if wallet.api_locked {
             self.content.append(&wrapped(
-                "Paid API calls are LOCKED by tender. Middle-click Waybar or click Unlock API to allow `tender gen`.",
+                "Paid API calls are LOCKED by tender. Middle-click the lamp or click Unlock API to allow `tender gen`.",
                 &["banner"], None,
             ));
         }
         if wallet.exhausted_402 {
             self.content.append(&wrapped(
-                "Gemini API Prepay balance hit $0 (HTTP 402). Add credits in AI Studio, then click +$25 or run `tender topup`.",
+                "Gemini API Prepay balance hit $0. Add credits in AI Studio, then click +$25 or run `tender topup`.",
                 &["banner", "stop"], None,
             ));
         } else if wallet.is_critical(cfg) {
@@ -792,7 +841,7 @@ impl Board {
                     "Paid Gemini API active ({}): ${:.2} of ${:.2} Prepay spent.",
                     cfg.default_model, wallet.spent_usd, wallet.deposit_usd
                 ),
-                &["banner", "caution"],
+                &["banner", "burn"],
                 None,
             ));
         }
@@ -895,7 +944,7 @@ impl Board {
         let api_color = if wallet.is_critical(cfg) {
             "stop"
         } else if wallet.api_active {
-            "caution"
+            "burn"
         } else {
             "frost"
         };
@@ -1210,7 +1259,8 @@ fn status_of(class: &str) -> Status {
     match class {
         "ok" => Status::Frost,
         "credits-ready" => Status::Go,
-        "low" | "cooldown" | "credits-wait" | "api-active" => Status::Caution,
+        "low" | "cooldown" | "credits-wait" => Status::Caution,
+        "api-active" => Status::Burn,
         "error" | "api-critical" | "credits-out" => Status::Stop,
         "locked" => Status::Violet,
         _ => Status::Idle,
@@ -1318,7 +1368,7 @@ mod tests {
     fn every_lamp_state_has_a_color_by_meaning() {
         assert_eq!(status_of(Level::Ok.class()), Status::Frost);
         assert_eq!(status_of(Level::Ready.class()), Status::Go);
-        assert_eq!(status_of(Level::ApiActive.class()), Status::Caution);
+        assert_eq!(status_of(Level::ApiActive.class()), Status::Burn);
         assert_eq!(status_of(Level::CreditsOut.class()), Status::Stop);
         assert_eq!(status_of(Level::Idle.class()), Status::Idle);
         for level in Level::ALL {

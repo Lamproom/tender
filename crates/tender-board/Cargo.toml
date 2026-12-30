@@ -1,6 +1,6 @@
 [package]
 name = "tender-board"
-description = "Optional GTK4 layer-shell drawer anchored under the Tender Waybar lamp"
+description = "Optional GTK4 layer-shell drawer anchored under the Tender lamp"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

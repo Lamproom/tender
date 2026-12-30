@@ -29,13 +29,14 @@ fn spacer() -> gtk::Box {
     b
 }
 
-/// A meter in the color of a label's `tone` class: `frost`, `caution`, `stop` or `dim`.
+/// A meter in the color of a label's `tone` class: `frost`, `caution`, `burn`, `stop` or `dim`.
 pub fn meter(fraction: f64, tone: &str) -> gtk::LevelBar {
     let m = widgets::meter(fraction, false);
     set_status(
         &m,
         match tone {
             "caution" => Status::Caution,
+            "burn" => Status::Burn,
             "stop" => Status::Stop,
             "dim" => Status::Idle,
             _ => Status::Frost,

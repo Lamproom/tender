@@ -3,7 +3,7 @@
    ~/.config/tender/style.css, or for every drawer in
    ~/.config/bar-anchor/style.css. A rule here wins over look.css whatever its
    selector, so a rule that sets a color names the state class (go, caution,
-   stop, frost, violet) it colors. */
+   burn, stop, frost, violet) it colors. */
 
 .small {
     font-size: 11px;
@@ -28,6 +28,13 @@
 .banner.caution {
     background-color: alpha(@ba_caution, 0.10);
     border-color: alpha(@ba_caution, 0.45);
+    color: @ba_bright;
+}
+
+/* Paid API use, in the suite's color for money being spent. */
+.banner.burn {
+    background-color: alpha(@ba_burn, 0.10);
+    border-color: alpha(@ba_burn, 0.45);
     color: @ba_bright;
 }
 
@@ -58,9 +65,9 @@
 }
 
 /* The lock button says when paid calls are locked or running. */
-.actions button.caution {
-    color: @ba_caution;
-    border-color: alpha(@ba_caution, 0.55);
+.actions button.burn {
+    color: @ba_burn;
+    border-color: alpha(@ba_burn, 0.55);
 }
 
 .actions button.violet {
