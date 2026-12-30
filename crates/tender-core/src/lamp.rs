@@ -9,6 +9,7 @@ use crate::credits::{
 };
 use crate::ledger::WalletSummary;
 use crate::snapshot::Snapshot;
+use crate::spend::AlertSeverity;
 
 /// Monochrome spark glyph (Nerd Font `nf-md-star_four_points`, `U+F0AE2`) and reset loop (`nf-md-refresh`, `U+F0450`).
 pub const SPARK: &str = "\u{f0ae2}";
@@ -110,6 +111,10 @@ pub enum Level {
     Error,
     ApiCritical,
     ApiActive,
+    /// Monthly spend cap breach, per-service cap breach, overdue or imminent renewal (<= urgent_days).
+    SpendCritical,
+    /// Metered spend spike above baseline threshold.
+    SpendWarn,
     /// A credit service is empty and its refill is more than `credit_long_wait_days` away.
     CreditsOut,
     Cooldown,
@@ -126,10 +131,12 @@ pub enum Level {
 }
 
 impl Level {
-    pub const ALL: [Level; 12] = [
+    pub const ALL: [Level; 14] = [
         Level::Error,
         Level::ApiCritical,
         Level::ApiActive,
+        Level::SpendCritical,
+        Level::SpendWarn,
         Level::CreditsOut,
         Level::Cooldown,
         Level::Low,
@@ -149,6 +156,16 @@ impl Level {
             return Level::ApiCritical;
         } else if wallet.api_active {
             return Level::ApiActive;
+        }
+        let mut spend_warn = false;
+        for alert in snap.spend.lamp_alerts() {
+            match alert.severity {
+                AlertSeverity::Critical => return Level::SpendCritical,
+                AlertSeverity::Warn => spend_warn = true,
+            }
+        }
+        if spend_warn {
+            return Level::SpendWarn;
         }
         if cfg.notify_mode == NotifyMode::Full {
             let fuel = fuel(snap, cfg, now);
@@ -186,6 +203,8 @@ impl Level {
             Level::Error => "error",
             Level::ApiCritical => "api-critical",
             Level::ApiActive => "api-active",
+            Level::SpendCritical => "critical",
+            Level::SpendWarn => "warn",
             Level::CreditsOut => "credits-out",
             Level::Cooldown => "cooldown",
             Level::Low => "low",
@@ -472,8 +491,14 @@ impl Lamp {
         tip.extend([agy_tip, api_tip]);
         tip.extend(snap.credits.iter().map(|v| v.summary(now)));
         tip.extend(batch_line(wallet));
+        tip.extend(
+            snap.spend
+                .lamp_alerts()
+                .map(|a| format!("{} - {}", a.title, a.body)),
+        );
         tip.extend(snap.problems.iter().cloned());
         tip.extend(snap.credit_problems.iter().cloned());
+        tip.extend(snap.spend_problems.iter().cloned());
         tip.push(hints.to_string());
         let tooltip = tip.join("\n");
 
@@ -500,6 +525,24 @@ impl Lamp {
                 (true, Some(hhmm)) => format!("{api_amount} · {RESET_GLYPH}{hhmm}"),
                 _ => api_amount,
             },
+            Level::SpendCritical => {
+                let tag = snap
+                    .spend
+                    .lamp_alerts()
+                    .find(|a| a.severity == AlertSeverity::Critical)
+                    .and_then(|a| a.lamp_tag.as_deref())
+                    .unwrap_or("CAP");
+                format!("{SPARK} {tag}")
+            }
+            Level::SpendWarn => {
+                let tag = snap
+                    .spend
+                    .lamp_alerts()
+                    .find(|a| a.severity == AlertSeverity::Warn)
+                    .and_then(|a| a.lamp_tag.as_deref())
+                    .unwrap_or("SPIKE");
+                format!("{SPARK} {tag}")
+            }
             Level::CreditsOut | Level::CreditsWait => format!("{SPARK} {}", empties()),
             // Like the paid API pill: what is left, no spark. Spent is the bare spark.
             Level::Ready => fuel
@@ -612,6 +655,8 @@ mod tests {
             credits: Vec::new(),
             spends: Vec::new(),
             credit_problems: Vec::new(),
+            spend: crate::spend::SpendSummary::default(),
+            spend_problems: Vec::new(),
         }
     }
 
@@ -913,5 +958,53 @@ mod tests {
             "{fuel:?}"
         );
         assert!(Lamp::error(&anyhow::anyhow!("x")).tanks.is_empty());
+    }
+
+    #[test]
+    fn spend_alerts_surface_only_for_cap_spike_or_imminent_renewal() {
+        use crate::spend::{AlertSeverity, SpendAlert};
+        let cfg = Config::default();
+        let mut snap = base();
+        // 30-day renewal alert stays off the lamp.
+        snap.spend.alerts.push(SpendAlert {
+            id: "renewal:suno:2027-01-14:soon".into(),
+            severity: AlertSeverity::Warn,
+            title: "Suno renews in 30d".into(),
+            body: "$288 due".into(),
+            surfaces_on_lamp: false,
+            lamp_tag: None,
+        });
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "idle");
+
+        // Spike turns the lamp yellow.
+        snap.spend.alerts.push(SpendAlert {
+            id: "spike:linode:2026-12".into(),
+            severity: AlertSeverity::Warn,
+            title: "Linode spend spike".into(),
+            body: "200% of baseline".into(),
+            surfaces_on_lamp: true,
+            lamp_tag: Some("SPIKE".into()),
+        });
+        let warn_lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(warn_lamp.class, "warn");
+        assert!(warn_lamp.text.contains("SPIKE"), "{}", warn_lamp.text);
+
+        // Imminent renewal or cap breach turns the lamp red.
+        snap.spend.alerts.push(SpendAlert {
+            id: "renewal:suno:2026-12-20:urgent".into(),
+            severity: AlertSeverity::Critical,
+            title: "Suno renews in 5d".into(),
+            body: "$288 due".into(),
+            surfaces_on_lamp: true,
+            lamp_tag: Some("REN 5d".into()),
+        });
+        let crit_lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(crit_lamp.class, "critical");
+        assert!(crit_lamp.text.contains("REN 5d"), "{}", crit_lamp.text);
+        assert_eq!(crit_lamp.tanks.len(), 1, "tanks stay AI-only");
+
+        // Paid API activity still outranks spend alerts.
+        snap.wallet.api_active = true;
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).class, "api-active");
     }
 }

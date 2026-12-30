@@ -1473,3 +1473,36 @@ fn doctor_passes_without_the_optional_parts_and_hide_needs_no_drawer() {
     assert!(failed.is_empty(), "{failed:?}");
     rig.expect(0, &["hide"]);
 }
+
+#[test]
+fn spend_summary_set_and_check_work_isolated() {
+    let fake = Fake::start(|_| ok(image_reply()));
+    let rig = Rig::new(&fake);
+    std::fs::create_dir_all(rig.path("config")).unwrap();
+    std::fs::write(
+        rig.path("config/config.toml"),
+        "[budget]\nmonthly_cap_usd = 50.0\nrenewal_warn_days = 30\nrenewal_urgent_days = 7\ntelegraph_alerts = false\n\n[subscriptions.linode]\ncategory = \"cloud\"\namount_usd = 12.0\ncadence = \"metered\"\npoller = \"linode\"\n\n[subscriptions.proton]\ncategory = \"security\"\namount_usd = 120.0\ncadence = \"annual\"\nrenew_date = \"2027-01-10\"\n",
+    )
+    .unwrap();
+    let set_out = rig.expect(
+        0,
+        &[
+            "spend", "set", "linode", "--usd", "55.25", "--note", "manual",
+        ],
+    );
+    assert!(set_out.contains("$55.25"), "{set_out}");
+
+    let raw = rig.expect(0, &["spend", "--json"]);
+    let v: Value = serde_json::from_str(&raw).unwrap();
+    assert!((v["summary"]["monthly_total_usd"].as_f64().unwrap() - 65.25).abs() < 1e-6);
+
+    let chk_raw = rig.expect(0, &["spend", "check", "--json"]);
+    let chk: Value = serde_json::from_str(&chk_raw).unwrap();
+    let alerts = chk["alerts"].as_array().unwrap();
+    assert!(
+        alerts
+            .iter()
+            .any(|a| a["id"].as_str().unwrap().starts_with("cap:total:")),
+        "{alerts:?}"
+    );
+}

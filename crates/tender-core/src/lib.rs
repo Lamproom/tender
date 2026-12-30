@@ -12,6 +12,7 @@ pub mod ledger;
 pub mod models;
 pub mod paths;
 pub mod snapshot;
+pub mod spend;
 pub mod store;
 pub mod suno;
 #[doc(hidden)]

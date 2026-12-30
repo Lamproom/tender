@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Tender
+Comment=Spend and renewal ledger for AI generation and recurring cloud services
+Exec=tender open
+Icon=lamproom-tender
+Categories=Office;Finance;Utility;
+StartupWMClass=io.github.nathanielinman.Tender

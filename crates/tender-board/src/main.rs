@@ -1,11 +1,15 @@
 //! `tender-board`: optional Wayland GTK4 layer-shell drawer for `tender`.
 
 #[cfg(target_os = "linux")]
+mod charts;
+#[cfg(target_os = "linux")]
 mod credits_ui;
 #[cfg(target_os = "linux")]
 mod drawer;
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "linux")]
+mod window;
 
 fn main() -> std::process::ExitCode {
     #[cfg(target_os = "linux")]

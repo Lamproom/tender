@@ -96,6 +96,11 @@ impl Paths {
         self.state_dir.join("credits-ledger.jsonl")
     }
 
+    /// Metered subscription readings, monthly history, and Telegraph alert dedup state.
+    pub fn spend_file(&self) -> PathBuf {
+        self.state_dir.join("spend.json")
+    }
+
     /// Tender's own Suno sign-in (`tender credits login suno`), readable by its owner only.
     pub fn suno_auth_file(&self) -> PathBuf {
         self.state_dir.join("suno-auth.json")
@@ -131,6 +136,18 @@ impl Paths {
 
     pub fn board_log(&self) -> PathBuf {
         self.runtime_dir.join("board.log")
+    }
+
+    pub fn window_socket(&self) -> PathBuf {
+        self.runtime_dir.join("window.sock")
+    }
+
+    pub fn window_lock(&self) -> PathBuf {
+        self.runtime_dir.join("window.lock")
+    }
+
+    pub fn window_log(&self) -> PathBuf {
+        self.runtime_dir.join("window.log")
     }
 
     /// Calls in flight. Kept with the ledger, not in the runtime directory, so every process that

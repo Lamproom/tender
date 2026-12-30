@@ -141,3 +141,48 @@ button.flat-chip.active {
 .tile.still:hover {
     background: @ba_tile;
 }
+
+/* ---- Tier 5 desktop window (Spend & Renewal Ledger) ---- */
+window.tender-window {
+    background-color: @ba_panel;
+    color: @ba_fg;
+}
+
+.tw-root {
+    background-color: @ba_panel;
+}
+
+.tw-topbar {
+    padding: 12px 18px 0 18px;
+    border-bottom: 1px solid @ba_border;
+}
+
+.tw-notice {
+    padding: 6px 18px 0 18px;
+}
+
+.tw-filterbar {
+    padding: 8px 18px 0 18px;
+}
+
+.tw-content {
+    padding: 14px 18px 20px 18px;
+}
+
+.tw-footer {
+    padding: 8px 18px;
+    border-top: 1px solid @ba_border;
+}
+
+.tw-kpi {
+    padding: 12px 14px;
+}
+
+.tw-root .frost { color: @ba_frost; }
+.tw-root .burn { color: @ba_burn; }
+.tw-root .caution { color: @ba_caution; }
+.tw-root .stop { color: @ba_stop; }
+.tw-root .go { color: @ba_go; }
+.tw-root .violet { color: @ba_violet; }
+.tw-root .dim { color: @ba_dim; }
+.tw-root .bright { color: @ba_bright; }

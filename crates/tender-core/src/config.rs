@@ -310,6 +310,203 @@ impl CloudCreditConfig {
     }
 }
 
+/// Recurring spend budget, spike detection, and renewal alert settings (`[budget]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct BudgetConfig {
+    /// Total monthly spend cap in USD (0 disables the cap alert).
+    pub monthly_cap_usd: f64,
+    /// Alert when a metered service hits at least this percent of its baseline (0 disables).
+    pub spike_pct: u16,
+    /// Send a normal Telegraph notice when an explicit/annual/quarterly renewal is within this many days.
+    pub renewal_warn_days: u16,
+    /// Send an urgent Telegraph notice and light the lamp within this many days of renewal.
+    pub renewal_urgent_days: u16,
+    /// Deliver deduplicated alerts through `notify-send` (Telegraph).
+    pub telegraph_alerts: bool,
+    /// How often `tender bar` polls metered services through already-live broker grants (0 disables).
+    pub spend_read_every_mins: u64,
+}
+
+impl Default for BudgetConfig {
+    fn default() -> Self {
+        Self {
+            monthly_cap_usd: 0.0,
+            spike_pct: 135,
+            renewal_warn_days: 30,
+            renewal_urgent_days: 7,
+            telegraph_alerts: true,
+            spend_read_every_mins: 60,
+        }
+    }
+}
+
+impl BudgetConfig {
+    fn validate(&self) -> Result<()> {
+        if !(0.0..=MAX_DEPOSIT_USD).contains(&self.monthly_cap_usd) {
+            bail!("[budget] monthly_cap_usd must be between 0 and {MAX_DEPOSIT_USD}");
+        }
+        if self.spike_pct != 0 && self.spike_pct < 100 {
+            bail!("[budget] spike_pct must be 0 (disabled) or at least 100");
+        }
+        if self.renewal_warn_days > 0 && self.renewal_urgent_days > self.renewal_warn_days {
+            bail!("[budget] renewal_urgent_days must not exceed renewal_warn_days");
+        }
+        Ok(())
+    }
+}
+
+/// Billing cycle for one `[subscriptions.<key>]` entry.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cadence {
+    #[default]
+    Monthly,
+    Quarterly,
+    Annual,
+    Metered,
+}
+
+pub const SPEND_POLLERS: [&str; 6] = [
+    "manual",
+    "cloudflare",
+    "linode",
+    "b2",
+    "github",
+    "gemini-prepay",
+];
+
+/// One recurring subscription, annual renewal, or metered cloud service (`[subscriptions.<key>]`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SubscriptionConfig {
+    pub name: Option<String>,
+    pub category: Option<String>,
+    /// Base recurring price per `cadence` (or baseline monthly estimate for `metered`).
+    pub amount_usd: f64,
+    pub cadence: Cadence,
+    /// Explicit next renewal date (`"YYYY-MM-DD"`).
+    pub renew_date: Option<chrono::NaiveDate>,
+    /// Day of month (1-31) for routine monthly renewals when `renew_date` is unset.
+    pub renew_day: Option<u8>,
+    pub auto_renew: bool,
+    /// Optional per-service monthly spend cap in USD.
+    pub monthly_cap_usd: Option<f64>,
+    /// Optional read-only poller (`manual`, `cloudflare`, `linode`, `b2`, `github`, `gemini-prepay`).
+    pub poller: Option<String>,
+    pub url: Option<String>,
+    pub note: Option<String>,
+}
+
+impl Default for SubscriptionConfig {
+    fn default() -> Self {
+        Self {
+            name: None,
+            category: None,
+            amount_usd: 0.0,
+            cadence: Cadence::Monthly,
+            renew_date: None,
+            renew_day: None,
+            auto_renew: true,
+            monthly_cap_usd: None,
+            poller: None,
+            url: None,
+            note: None,
+        }
+    }
+}
+
+impl SubscriptionConfig {
+    pub fn name(&self, key: &str) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
+        match key {
+            "cloudflare" => "Cloudflare".into(),
+            "linode" => "Linode".into(),
+            "b2" => "Backblaze B2".into(),
+            "github" => "GitHub".into(),
+            "gemini-prepay" => "Gemini API Prepay".into(),
+            "suno" => "Suno".into(),
+            "elevenlabs" => "ElevenLabs".into(),
+            "meshy" => "Meshy".into(),
+            "proton" => "Proton".into(),
+            "1password" => "1Password".into(),
+            other => {
+                let mut c = other.chars();
+                c.next()
+                    .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
+                    .unwrap_or_default()
+            }
+        }
+    }
+
+    pub fn category(&self) -> String {
+        self.category
+            .as_deref()
+            .map(|c| c.trim().to_ascii_lowercase())
+            .filter(|c| !c.is_empty())
+            .unwrap_or_else(|| "other".into())
+    }
+
+    pub fn poller(&self) -> &str {
+        self.poller.as_deref().unwrap_or("manual")
+    }
+
+    fn validate(&self, key: &str) -> Result<()> {
+        let at = |what: &str| format!("[subscriptions.{key}] {what}");
+        if key.is_empty()
+            || !key
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+        {
+            bail!("[subscriptions.{key}]: keys are lower case letters, digits, - and _");
+        }
+        if !(0.0..=MAX_DEPOSIT_USD).contains(&self.amount_usd) {
+            bail!(
+                "{}",
+                at(&format!(
+                    "amount_usd must be between 0 and {MAX_DEPOSIT_USD}"
+                ))
+            );
+        }
+        if let Some(d) = self.renew_day
+            && !(1..=31).contains(&d)
+        {
+            bail!("{}", at("renew_day must be between 1 and 31"));
+        }
+        if let Some(cap) = self.monthly_cap_usd
+            && !(cap > 0.0 && cap <= MAX_DEPOSIT_USD)
+        {
+            bail!(
+                "{}",
+                at(&format!(
+                    "monthly_cap_usd must be above 0 and at most {MAX_DEPOSIT_USD}"
+                ))
+            );
+        }
+        if let Some(p) = &self.poller
+            && !SPEND_POLLERS.contains(&p.as_str())
+        {
+            bail!(
+                "{}",
+                at(&format!(
+                    "poller must be one of {}",
+                    SPEND_POLLERS.join(", ")
+                ))
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExtraSubscriptionsFile {
+    #[serde(default)]
+    subscriptions: BTreeMap<String, SubscriptionConfig>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -338,6 +535,11 @@ pub struct Config {
     pub notify_exclude: Vec<String>,
     pub cloud_credit: CloudCreditConfig,
     pub credits: BTreeMap<String, CreditConfig>,
+    pub budget: BudgetConfig,
+    /// Extra TOML files containing `[subscriptions.*]` entries (for private household bills kept
+    /// outside shared dot-files). Missing files are skipped; explicit entries in `config.toml` win.
+    pub subscriptions_files: Vec<String>,
+    pub subscriptions: BTreeMap<String, SubscriptionConfig>,
 }
 
 impl Default for Config {
@@ -361,6 +563,9 @@ impl Default for Config {
             notify_exclude: Vec::new(),
             cloud_credit: CloudCreditConfig::default(),
             credits: BTreeMap::new(),
+            budget: BudgetConfig::default(),
+            subscriptions_files: Vec::new(),
+            subscriptions: BTreeMap::new(),
         }
     }
 }
@@ -368,7 +573,7 @@ impl Default for Config {
 impl Config {
     /// Load configuration from `path`, returning `Config::default()` if the file does not exist.
     pub fn load(path: &Path) -> Result<Self> {
-        let cfg: Self = match std::fs::read_to_string(path) {
+        let mut cfg: Self = match std::fs::read_to_string(path) {
             Ok(raw) => toml::from_str(&raw)
                 .with_context(|| format!("invalid config at {}", path.display()))?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
@@ -376,6 +581,32 @@ impl Config {
                 return Err(e).with_context(|| format!("reading config {}", path.display()));
             }
         };
+        let files = cfg.subscriptions_files.clone();
+        for raw_file in files {
+            let expanded = crate::paths::expand_tilde(&raw_file);
+            let extra_path = if expanded.is_relative() {
+                path.parent()
+                    .map(|dir| dir.join(&expanded))
+                    .unwrap_or(expanded)
+            } else {
+                expanded
+            };
+            let raw = match std::fs::read_to_string(&extra_path) {
+                Ok(r) => r,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(e).with_context(|| {
+                        format!("reading subscriptions file {}", extra_path.display())
+                    });
+                }
+            };
+            let extra: ExtraSubscriptionsFile = toml::from_str(&raw).with_context(|| {
+                format!("invalid subscriptions file at {}", extra_path.display())
+            })?;
+            for (k, v) in extra.subscriptions {
+                cfg.subscriptions.entry(k).or_insert(v);
+            }
+        }
         cfg.validate()
             .with_context(|| format!("invalid config at {}", path.display()))?;
         Ok(cfg)
@@ -401,6 +632,10 @@ impl Config {
         self.cloud_credit.validate()?;
         for (key, c) in &self.credits {
             c.validate(key)?;
+        }
+        self.budget.validate()?;
+        for (key, s) in &self.subscriptions {
+            s.validate(key)?;
         }
         for key in &self.notify_exclude {
             if key != ANTIGRAVITY && !self.credits.contains_key(key) {
@@ -580,5 +815,47 @@ mod tests {
         assert_eq!(cfg.notify_mode, NotifyMode::Empty);
         assert!(cfg.watches("antigravity"));
         assert_eq!(cfg.credits["suno"].name("suno"), "Suno");
+    }
+
+    #[test]
+    fn budget_subscriptions_and_extra_files_merge_and_validate() {
+        let dir = TempDir::new("cfg-spend");
+        let extra = dir.path().join("private.toml");
+        std::fs::write(
+            &extra,
+            "[subscriptions.proton]\namount_usd = 120.0\ncadence = \"annual\"\ncategory = \"security\"\nrenew_date = \"2027-06-15\"\n[subscriptions.cloudflare]\namount_usd = 99.0\n",
+        )
+        .unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(
+            &p,
+            format!(
+                "subscriptions_files = [\"{}\", \"missing-file.toml\"]\n\n[budget]\nmonthly_cap_usd = 250.0\nspike_pct = 140\nrenewal_warn_days = 30\nrenewal_urgent_days = 7\n\n[subscriptions.cloudflare]\namount_usd = 5.0\ncadence = \"monthly\"\ncategory = \"cloud\"\npoller = \"cloudflare\"\n",
+                extra.display()
+            ),
+        )
+        .unwrap();
+        let cfg = Config::load(&p).unwrap();
+        assert!((cfg.budget.monthly_cap_usd - 250.0).abs() < 1e-9);
+        assert_eq!(cfg.budget.spike_pct, 140);
+        // Explicit config.toml entry wins over subscriptions_files.
+        assert!((cfg.subscriptions["cloudflare"].amount_usd - 5.0).abs() < 1e-9);
+        assert_eq!(cfg.subscriptions["cloudflare"].poller(), "cloudflare");
+        assert_eq!(cfg.subscriptions["proton"].name("proton"), "Proton");
+        assert_eq!(cfg.subscriptions["proton"].cadence, Cadence::Annual);
+
+        for bad in [
+            "[budget]\nmonthly_cap_usd = -1.0",
+            "[budget]\nspike_pct = 50",
+            "[budget]\nrenewal_warn_days = 10\nrenewal_urgent_days = 15",
+            "[subscriptions.Bad]\namount_usd = 5.0",
+            "[subscriptions.x]\namount_usd = nan",
+            "[subscriptions.x]\npoller = \"magic\"",
+            "[subscriptions.x]\nrenew_day = 0",
+            "[subscriptions.x]\nmonthly_cap_usd = 0.0",
+        ] {
+            std::fs::write(&p, bad).unwrap();
+            assert!(Config::load(&p).is_err(), "accepted: {bad}");
+        }
     }
 }

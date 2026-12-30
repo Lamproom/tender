@@ -32,6 +32,11 @@ tender cloud-credit [list] [--json]
 tender cloud-credit add <usd> [--months N] [--note <text>]
 tender cloud-credit set <usd> [--months N] [--note <text>]
 tender cloud-credit clear
+tender spend [summary] [--json]
+tender spend read [<key>...] [--if-granted] [--quiet]
+tender spend set <key> --usd <amount> [--month YYYY-MM] [--note <text>]
+tender spend check [--notify] [--json]
+tender open [--tab overview|subscriptions|renewals|ledger]
 ```
 
 Each line in `manifest.jsonl` is JSON with `prompt` and `out` (plus optional `key`, `size`, `aspect`, `refs`, `tag`):

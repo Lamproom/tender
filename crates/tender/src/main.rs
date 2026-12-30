@@ -7,6 +7,7 @@ mod cmd_bar;
 mod cmd_batch;
 mod cmd_credits;
 mod cmd_gen;
+mod cmd_spend;
 mod cmd_wallet;
 mod out;
 
@@ -23,6 +24,9 @@ Usage:
   tender toggle [--center]        Open or close the tender-board drawer
   tender show [--center]          Open the tender-board drawer
   tender hide                     Close the drawer if it is open
+  tender open [--tab <name>] [--demo]
+                                  Open the Tier 5 Spend & Renewal Ledger window
+                                  (overview, subscriptions, renewals, ledger)
   tender gen [-p|--prompt] <text> -o|--out <path> [--model <id>] [--ref <img_path>]...
              [--aspect 1:1] [--size 1K] [--tag <label>] [--allow-paid] [--overwrite]
              [--dry-run] [--json]
@@ -55,6 +59,13 @@ Usage:
   tender credits spend <service> <credits> [--downloads N] [--what <text>] [--tag <label>]
                                   Record credits spent, so the balance drops before the next read
   tender credits open <service>   Open the service's usage page (`url` in its config)
+  tender spend [summary] [--json] Show recurring subscriptions, renewals and burn breakdown
+  tender spend read [<key>...] [--if-granted] [--quiet]
+                                  Poll metered services via broker (read-only)
+  tender spend set <key> --usd <amount> [--month YYYY-MM] [--note <text>]
+                                  Record a manual metered spend reading
+  tender spend check [--notify] [--json]
+                                  Evaluate budget caps, spikes and renewal alerts (Telegraph)
   tender lock                     Lock paid API calls (kill-switch)
   tender unlock                   Unlock paid API calls
   tender lock-toggle              Toggle paid API lock state
@@ -118,10 +129,12 @@ fn run(args: &[String]) -> Result<i32> {
         "toggle" => cmd_bar::toggle("toggle", rest),
         "show" => cmd_bar::toggle("show", rest),
         "hide" => cmd_bar::toggle("hide", rest),
+        "open" => cmd_bar::open(rest),
         "gen" => cmd_gen::run(rest),
         "batch" => cmd_batch::run(rest),
         "status" => cmd_wallet::status(rest),
         "credits" => cmd_credits::run(rest),
+        "spend" => cmd_spend::run(rest),
         "lock" => cmd_wallet::set_lock("lock", Some(true), rest),
         "unlock" => cmd_wallet::set_lock("unlock", Some(false), rest),
         "lock-toggle" => cmd_wallet::set_lock("lock-toggle", None, rest),

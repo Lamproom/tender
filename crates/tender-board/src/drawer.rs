@@ -410,6 +410,10 @@ impl Board {
         }
         match press.key {
             gdk::Key::BackSpace => self.close_detail(),
+            gdk::Key::o => {
+                self.send_cli(["open"]);
+                self.hide(Close::Asked);
+            }
             gdk::Key::l => self.send_cli(["lock-toggle"]),
             gdk::Key::b => self.send_cli(["open-billing"]),
             gdk::Key::r => match self.detail.borrow().clone() {
@@ -701,6 +705,7 @@ impl Board {
                 ("1-3", "tabs"),
                 ("r", "read"),
                 ("l", "lock"),
+                ("o", "ledger"),
                 ("Esc", "close"),
             ]
         });
@@ -729,6 +734,8 @@ impl Board {
         let chip = match level {
             Level::Error => "NEEDS FIXING",
             Level::ApiCritical => "API CAP WARNING",
+            Level::SpendCritical => "SPEND / RENEWAL",
+            Level::SpendWarn => "SPEND SPIKE",
             _ if wallet.api_locked => LOCKED_CHIP,
             Level::ApiActive => "PAID API ACTIVE",
             Level::CreditsOut => "CREDITS OUT",
@@ -865,6 +872,7 @@ impl Board {
 
         let agy_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let agy_title = label("Antigravity 5h (NB2 included)", &["meter-title"]);
+        agy_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         agy_title.set_hexpand(true);
         let agy_val_str = if agy.on_cooldown {
             format!("0 / ~{} left", agy.estimated_cap)
@@ -924,6 +932,7 @@ impl Board {
             _ => "Starts on next gen".to_string(),
         };
         let l_sub = label(&agy_left_s, &["small", "dim"]);
+        l_sub.set_ellipsize(gtk::pango::EllipsizeMode::End);
         l_sub.set_hexpand(true);
         let r_sub = label(&agy_right_s, &["small", "dim"]);
         agy_sub.append(&l_sub);
@@ -940,6 +949,7 @@ impl Board {
 
         let api_top = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let api_title = label(&format!("Gemini API Prepay ({short_m})"), &["meter-title"]);
+        api_title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         api_title.set_hexpand(true);
         let api_color = if wallet.is_critical(cfg) {
             "stop"
@@ -975,6 +985,7 @@ impl Board {
             ),
             &["small", "dim"],
         );
+        api_l.set_ellipsize(gtk::pango::EllipsizeMode::End);
         api_l.set_hexpand(true);
         let api_r = label(
             &format!("~{est_std} std / ~{est_batch} batch"),
@@ -985,12 +996,13 @@ impl Board {
         api_card.append(&api_sub);
         if has_cloud {
             let cloud_sub = gtk::Box::new(gtk::Orientation::Horizontal, 6);
-            let cloud_l = label(
+            let cloud_l = wrapped(
                 &format!(
-                    "Cloud credit: ${:.2} left · Prepay: ${:.2}",
+                    "Cloud: ${:.2} left · Prepay: ${:.2}",
                     wallet.cloud_credit_remaining_usd, wallet.prepay_remaining_usd
                 ),
                 &["small", "dim"],
+                None,
             );
             cloud_l.set_hexpand(true);
             cloud_sub.append(&cloud_l);
@@ -1092,6 +1104,30 @@ impl Board {
         let wallet = &snap.wallet;
         let filter = self.filter.borrow().clone();
 
+        let open_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let summary_lbl = label(
+            &format!(
+                "Recurring: ${:.2}/mo (${:.0}/yr)",
+                snap.spend.monthly_total_usd, snap.spend.annual_total_usd
+            ),
+            &["small", "dim"],
+        );
+        summary_lbl.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        summary_lbl.set_hexpand(true);
+        let open_btn = gtk::Button::with_label("Full ledger [o]");
+        open_btn.add_css_class("flat-chip");
+        open_btn.set_focus_on_click(false);
+        let w = Rc::downgrade(self);
+        open_btn.connect_clicked(move |_| {
+            if let Some(d) = w.upgrade() {
+                d.send_cli(["open"]);
+                d.hide(Close::Asked);
+            }
+        });
+        open_row.append(&summary_lbl);
+        open_row.append(&open_btn);
+        self.content.append(&open_row);
+
         if !snap.credits.is_empty() {
             let chips = gtk::Box::new(gtk::Orientation::Horizontal, 4);
             let mut options: Vec<(Option<String>, String)> = vec![
@@ -1129,7 +1165,7 @@ impl Board {
         sum.add_css_class("tile");
         if snap.credits.is_empty() {
             sum.append(&label("CYCLE SUMMARY", &["section"]));
-            sum.append(&label(
+            sum.append(&wrapped(
                 &format!(
                     "Today: ${:.4} ({} calls) · Cycle: ${:.4} / ${:.2} ({} calls)",
                     wallet.today_spent_usd,
@@ -1139,6 +1175,7 @@ impl Board {
                     wallet.calls_in_cycle
                 ),
                 &["small"],
+                None,
             ));
         } else {
             sum.append(&label(
@@ -1259,9 +1296,9 @@ fn status_of(class: &str) -> Status {
     match class {
         "ok" => Status::Frost,
         "credits-ready" => Status::Go,
-        "low" | "cooldown" | "credits-wait" => Status::Caution,
+        "low" | "cooldown" | "credits-wait" | "warn" => Status::Caution,
         "api-active" => Status::Burn,
-        "error" | "api-critical" | "credits-out" => Status::Stop,
+        "error" | "api-critical" | "credits-out" | "critical" => Status::Stop,
         "locked" => Status::Violet,
         _ => Status::Idle,
     }
@@ -1362,6 +1399,10 @@ mod tests {
             }
         }
         assert!(!APP_CSS.contains("@define-color"));
+        assert!(
+            bar_anchor::kit::has_hex_color(APP_CSS).is_none(),
+            "style.css must not contain hex color literals"
+        );
     }
 
     #[test]
@@ -1369,6 +1410,8 @@ mod tests {
         assert_eq!(status_of(Level::Ok.class()), Status::Frost);
         assert_eq!(status_of(Level::Ready.class()), Status::Go);
         assert_eq!(status_of(Level::ApiActive.class()), Status::Burn);
+        assert_eq!(status_of(Level::SpendCritical.class()), Status::Stop);
+        assert_eq!(status_of(Level::SpendWarn.class()), Status::Caution);
         assert_eq!(status_of(Level::CreditsOut.class()), Status::Stop);
         assert_eq!(status_of(Level::Idle.class()), Status::Idle);
         for level in Level::ALL {

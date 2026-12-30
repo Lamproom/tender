@@ -16,6 +16,7 @@ use crate::ledger::{
     sync_cloud_credits, sync_cloud_credits_in_state,
 };
 use crate::paths::Paths;
+use crate::spend::{SpendState, SpendSummary, summarize as summarize_spend};
 use crate::store::FileStamp;
 
 const DEFAULT_SWEEP_INTERVAL: Duration = Duration::from_secs(300);
@@ -33,6 +34,10 @@ pub struct Snapshot {
     pub spends: Vec<Spend>,
     /// Damaged credit files. Shown, but they never stop a paid image call.
     pub credit_problems: Vec<String>,
+    /// Recurring subscriptions, metered spend, 12-month forecast, and alerts.
+    pub spend: SpendSummary,
+    /// Damaged spend state file. Shown, never blocks paid image calls.
+    pub spend_problems: Vec<String>,
 }
 
 fn build_credit_views(
@@ -91,6 +96,20 @@ pub fn load_credits(ctx: &Ctx, now: DateTime<Utc>) -> (Vec<ServiceView>, Vec<Spe
     (views, spends, problems)
 }
 
+/// Recurring spend summary as of `now`. A damaged `spend.json` is reported, not fatal.
+pub fn load_spend(
+    ctx: &Ctx,
+    wallet: &WalletSummary,
+    now: DateTime<Utc>,
+) -> (SpendSummary, Vec<String>) {
+    let mut problems = Vec::new();
+    let state = SpendState::load(&ctx.paths.spend_file()).unwrap_or_else(|e| {
+        problems.push(format!("{e:#}"));
+        SpendState::default()
+    });
+    (summarize_spend(&ctx.cfg, &state, wallet, now), problems)
+}
+
 pub fn activity(paths: &Paths, now: DateTime<Utc>) -> Activity {
     let (in_flight, marker_usd) = live_markers(&paths.active_dir(), &paths.ledger_file());
     let mut act = count_batches(&paths.batches_dir(), now);
@@ -125,6 +144,7 @@ impl Snapshot {
         let (wallet, bad_lines) = load_wallet(ctx, &state, act, now)?;
         let problems = collect_problems(&bad_lines, act.batches_unreadable);
         let (credits, spends, credit_problems) = load_credits(ctx, now);
+        let (spend, spend_problems) = load_spend(ctx, &wallet, now);
         Ok(Self {
             agy,
             state,
@@ -133,6 +153,8 @@ impl Snapshot {
             credits,
             spends,
             credit_problems,
+            spend,
+            spend_problems,
         })
     }
 }
@@ -160,6 +182,7 @@ pub struct SnapshotCache {
     batches: BatchCache,
     credits: Option<Stamped<CreditsState>>,
     spends: Option<Stamped<(Vec<Spend>, usize)>>,
+    spend: Option<Stamped<SpendState>>,
     scanner: TranscriptScanner,
     brain_dirs_cache: Option<(Vec<String>, Instant, Vec<PathBuf>)>,
 }
@@ -181,6 +204,7 @@ impl SnapshotCache {
             batches: BatchCache::default(),
             credits: None,
             spends: None,
+            spend: None,
             scanner,
             brain_dirs_cache: None,
         }
@@ -322,6 +346,14 @@ impl SnapshotCache {
             credit_problems,
             now,
         );
+        let mut spend_problems = Vec::new();
+        let spend_state =
+            Self::load_stamped(&mut self.spend, &paths.spend_file(), SpendState::load)
+                .unwrap_or_else(|e| {
+                    spend_problems.push(format!("{e:#}"));
+                    SpendState::default()
+                });
+        let spend = summarize_spend(&ctx.cfg, &spend_state, &wallet, now);
 
         let snap = Snapshot {
             agy,
@@ -331,6 +363,8 @@ impl SnapshotCache {
             credits,
             spends,
             credit_problems,
+            spend,
+            spend_problems,
         };
         Ok((ctx.cfg, snap))
     }

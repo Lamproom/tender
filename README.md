@@ -35,7 +35,7 @@ Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local tr
 - **Paid images are not thrown away:** An image that can't be written goes to `~/.local/state/tender/recovered/`, an existing file is kept unless you pass `--overwrite`, and a batch stays collectable until every image in it is saved. A submit whose answer got lost is recorded, and `tender batch recover` finds the batch instead of buying it again.
 - **Monthly credits (`tender credits`):** Each `[credits.<name>]` table in `config.toml` is a subscription that refills on a day of the month. ElevenLabs and Meshy balances are read from their APIs through `broker` (`ELEVENLABS_API_KEY`, `MESHY_API_KEY`). Suno has no API keys, so tender signs in to it once in your browser (Log in on its card in the drawer, or `tender credits login suno`) and reads it with the others from then on. Any other service is reported with `tender credits set` by whoever just checked. Tender keeps every reading, spots refills (the balance rose), assumes the allowance is back once a reset passes unread, closes a cycle early when credits come back ahead of `reset_day`, flags a refill that is overdue, and suggests a new `reset_day` after two refills on another day. It never edits the config.
 - **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
-- **Bar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, or with `notify_mode = "full"` `credits-ready` while one has something left and `credits-spent` once all are, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service, opened by the Details button on its card); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
+- **Bar lamp + GTK4 drawer (`tender-board`) + Tier 5 window:** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `critical` / `warn` for spend cap breaches, spikes or imminent renewals <= `renewal_urgent_days`, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, or with `notify_mode = "full"` `credits-ready` while one has something left and `credits-spent` once all are, plus `locked`, and `error` when its state can't be read). Click opens the anchored `388px` `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service); press `o` or click `Full ledger [o]` to open the Tier 5 Spend & Renewal Ledger window (`Overview`, `Subscriptions`, `Renewals`, `API & Credits`) with category burn charts, 12-month renewal spike forecast, optional read-only metered pollers (`cloudflare`, `linode`, `b2`, `github`, `gemini-prepay`), and deduplicated Telegraph alerts (`30d` / `7d` / cap / spike). Middle-click toggles the API kill-switch; right-click opens AI Studio billing.
 
 ## Commands
 
@@ -44,6 +44,8 @@ tender bar                                   # JSON stream for Gantry or Waybar
 tender toggle [--center]                     # Toggle GTK4 drawer
 tender show [--center]                       # Open the drawer
 tender hide                                  # Close it if it is open
+tender open [--tab <name>] [--demo]          # Open Tier 5 Spend & Renewal Ledger window
+                                             #   tabs: overview, subscriptions, renewals, ledger
 tender status [--json]                       # Show 5h bucket + Prepay wallet
 tender gen [-p|--prompt] "..." -o out.png    # Paid Gemini API generation via broker
   [--model gemini-nano-banana-2.1] [--ref img.png]... [--aspect 1:1] [--size 1K] [--tag name] [--allow-paid] [--overwrite] [--dry-run]
@@ -64,6 +66,10 @@ tender credits set <name> --left N           # Record a balance someone checked
 tender credits spend <name> <credits>        # Record credits spent before the next reading
   [--downloads N] [--what <text>] [--tag <label>]
 tender credits open <name>                   # Open the service's usage page
+tender spend [summary] [--json]              # Subscriptions, renewals, burn & forecast
+tender spend read [<key>...] [--if-granted]  # Poll metered services via broker (read-only)
+tender spend set <key> --usd <amount>        # Record a manual metered spend reading
+tender spend check [--notify] [--json]       # Check budget caps, spikes and renewals (Telegraph)
 tender lock | unlock | lock-toggle           # API kill-switch
 tender deposit <usd> [--reset-spent]         # Set Prepay deposit (optionally new cycle)
 tender topup <usd>                           # Add USD to deposit and clear 402 block
@@ -186,7 +192,7 @@ The drawer looks like every other bar-anchor drawer (Switchyard's palette and a 
 font = "Iosevka"   # unset keeps the shared drawer font
 ```
 
-Its keys are the ones every drawer shares: `1`-`3`, Tab and Shift+Tab switch tabs, and Esc steps back out of a service's detail view, then closes the drawer. Tender's own: `r` reads balances (only the open service's in its detail view), `l` locks or unlocks paid API calls, `b` opens billing, Backspace leaves a detail view. Letters never act with Ctrl, Alt or Super held, or again while held down.
+Its keys are the ones every drawer shares: `1`-`3`, Tab and Shift+Tab switch tabs, and Esc steps back out of a service's detail view, then closes the drawer. Tender's own: `r` reads balances (only the open service's in its detail view), `l` locks or unlocks paid API calls, `o` opens the Tier 5 Spend & Renewal Ledger window, `b` opens billing, Backspace leaves a detail view. Letters never act with Ctrl, Alt or Super held, or again while held down.
 
 ## Install
 

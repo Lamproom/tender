@@ -38,6 +38,10 @@ struct CliOpts {
     anchor: Option<Anchor>,
     shot_out: Option<String>,
     shot_tab: Option<String>,
+    window: bool,
+    demo: bool,
+    tab: Option<String>,
+    size: (i32, i32),
 }
 
 fn parse_args() -> Result<CliOpts, i32> {
@@ -46,15 +50,35 @@ fn parse_args() -> Result<CliOpts, i32> {
         anchor: None,
         shot_out: None,
         shot_tab: None,
+        window: false,
+        demo: false,
+        tab: None,
+        size: (1160, 760),
     };
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "-h" | "--help" => {
                 println!(
-                    "tender-board [--anchor <json>] [--shot <out.png> [overview|resets|ledger|<service>]]"
+                    "tender-board [--anchor <json>] [--window [--demo] [--tab <name>] [--size WxH]] [--shot <out.png> [overview|resets|ledger|subscriptions|renewals|<service>]]"
                 );
                 return Err(0);
+            }
+            "--window" => opts.window = true,
+            "--demo" => opts.demo = true,
+            "--tab" => {
+                i += 1;
+                opts.tab = args.get(i).cloned();
+            }
+            "--size" => {
+                i += 1;
+                if let Some((w, h)) = args.get(i).and_then(|s| s.split_once('x'))
+                    && let (Ok(w), Ok(h)) = (w.parse::<i32>(), h.parse::<i32>())
+                    && w > 200
+                    && h > 200
+                {
+                    opts.size = (w, h);
+                }
             }
             "--anchor" => {
                 i += 1;
@@ -101,6 +125,7 @@ fn watch(paths: &Paths, tx: &Sender<Msg>) -> Vec<gio::FileMonitor> {
             paths.ledger_file(),
             paths.credits_file(),
             paths.credits_ledger_file(),
+            paths.spend_file(),
             // A sign-in starting, finishing or giving up changes what the Suno card says.
             paths.suno_login_file(),
             paths.suno_auth_file(),
@@ -146,6 +171,20 @@ pub fn run() -> i32 {
         Ok(o) => o,
         Err(code) => return code,
     };
+    if opts.window {
+        let tab = opts
+            .tab
+            .as_deref()
+            .or(opts.shot_tab.as_deref())
+            .and_then(crate::window::WinTab::parse)
+            .unwrap_or(crate::window::WinTab::Overview);
+        return crate::window::run(crate::window::WindowOpts {
+            demo: opts.demo,
+            tab,
+            shot_out: opts.shot_out,
+            size: opts.size,
+        });
+    }
     let is_shot = opts.shot_out.is_some();
     let initial_anchor = opts.anchor;
     let shot_out = opts.shot_out;

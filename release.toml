@@ -1,3 +1,4 @@
 name = "tender"
 bins = ["tender", "tender-board"]
+linux_include = ["packaging/*.desktop"]
 notes_file = "docs/releases/{version}.md"

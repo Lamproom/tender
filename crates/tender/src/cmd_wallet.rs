@@ -812,6 +812,49 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
         line(OK, "credits", format!("{} ({reach}, {day})", v.key));
     }
 
+    match tender_core::spend::SpendState::load(&p.spend_file()) {
+        Ok(st) => {
+            let poller_count = ctx
+                .cfg
+                .subscriptions
+                .values()
+                .filter(|s| s.poller() != "manual")
+                .count();
+            line(
+                OK,
+                "spend",
+                format!(
+                    "{} ({} subscriptions, {poller_count} polled, {} history months)",
+                    p.spend_file().display(),
+                    ctx.cfg.subscriptions.len(),
+                    st.history.len()
+                ),
+            );
+            for (k, sub) in &ctx.cfg.subscriptions {
+                let keys = tender_core::spend::poller_keys(sub.poller());
+                if keys.is_empty() {
+                    continue;
+                }
+                let missing: Vec<&str> = keys
+                    .iter()
+                    .copied()
+                    .filter(|env| {
+                        !std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
+                            && !listed.iter().any(|(n, _)| n == env)
+                    })
+                    .collect();
+                if !missing.is_empty() {
+                    line(
+                        INFO,
+                        "spend",
+                        format!("{k}: missing broker secret(s) {}", missing.join(", ")),
+                    );
+                }
+            }
+        }
+        Err(e) => line(FAIL, "spend", format!("{e:#}")),
+    }
+
     #[cfg(target_os = "linux")]
     match crate::cmd_bar::board_exe() {
         Some(p) => line(OK, "board", p.display().to_string()),

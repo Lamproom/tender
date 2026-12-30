@@ -217,6 +217,7 @@ mod watch {
                 paths.ledger_file(),
                 paths.credits_file(),
                 paths.credits_ledger_file(),
+                paths.spend_file(),
                 paths.suno_auth_file(),
                 paths.suno_login_file(),
             ] {
@@ -511,6 +512,7 @@ pub fn bar(rest: &[String]) -> Result<i32> {
     none("bar", rest)?;
     let paths = Paths::from_env();
     let mut reader = CreditReader::default();
+    let mut spend_reader = SpendReader::default();
     let mut out = std::io::stdout().lock();
     let mut cache = SnapshotCache::new();
     archive_finished(&paths.batches_dir());
@@ -532,6 +534,15 @@ pub fn bar(rest: &[String]) -> Result<i32> {
             last_check = Instant::now();
             if let Some((cfg, snap)) = loaded {
                 reader.tick(&cfg);
+                spend_reader.tick(&cfg, &snap);
+                if !snap.spend.alerts.is_empty() {
+                    let _ = tender_core::spend::dispatch_alerts(
+                        &paths,
+                        &cfg,
+                        &snap.spend.alerts,
+                        Utc::now(),
+                    );
+                }
                 let brains = cache.brain_dirs(&paths, &cfg.antigravity_brain_dirs);
                 let logs = cache.active_transcript_log_dirs(128);
                 if !synced_once || brains != synced_brains || logs != synced_logs {
@@ -543,6 +554,7 @@ pub fn bar(rest: &[String]) -> Result<i32> {
                 last_state = Some((cfg, snap));
             } else {
                 reader.reap();
+                spend_reader.reap();
                 let brains = cache.brain_dirs(&paths, &[]);
                 let logs = cache.active_transcript_log_dirs(128);
                 if !synced_once || brains != synced_brains || logs != synced_logs {
@@ -563,10 +575,17 @@ pub fn bar(rest: &[String]) -> Result<i32> {
                 let due = last_state
                     .as_ref()
                     .and_then(|(cfg, _)| reader.time_until_due(cfg));
+                let spend_due = last_state
+                    .as_ref()
+                    .and_then(|(cfg, snap)| spend_reader.time_until_due(cfg, snap));
+                let min_due = match (due, spend_due) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (a, b) => a.or(b),
+                };
                 let wait = watch::next_deadline(
                     last_state.as_ref(),
-                    due,
-                    reader.has_child(),
+                    min_due,
+                    reader.has_child() || spend_reader.has_child(),
                     Utc::now(),
                     last_check,
                 );
@@ -617,10 +636,20 @@ pub fn bar(rest: &[String]) -> Result<i32> {
     // Relaxed fallback for non-Linux targets (or if inotify cannot be initialized).
     while !reader_gone() {
         let (lamp, loaded) = build(&mut cache, &paths);
-        if let Some((cfg, _)) = loaded {
+        if let Some((cfg, snap)) = loaded {
             reader.tick(&cfg);
+            spend_reader.tick(&cfg, &snap);
+            if !snap.spend.alerts.is_empty() {
+                let _ = tender_core::spend::dispatch_alerts(
+                    &paths,
+                    &cfg,
+                    &snap.spend.alerts,
+                    Utc::now(),
+                );
+            }
         } else {
             reader.reap();
+            spend_reader.reap();
         }
         if !emit(&mut out, &mut last_line, lamp) {
             break;
@@ -693,6 +722,66 @@ impl CreditReader {
         };
         self.child = std::process::Command::new(exe)
             .args(["credits", "read", "--if-granted", "--quiet"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+    }
+}
+
+/// Periodically polls configured metered spend services when a broker grant is already live.
+#[derive(Default)]
+struct SpendReader {
+    last: Option<Instant>,
+    child: Option<std::process::Child>,
+}
+
+impl SpendReader {
+    fn reap(&mut self) {
+        if let Some(c) = &mut self.child {
+            match c.try_wait() {
+                Ok(None) => {}
+                _ => self.child = None,
+            }
+        }
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn has_child(&self) -> bool {
+        self.child.is_some()
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fn time_until_due(&self, cfg: &Config, snap: &Snapshot) -> Option<Duration> {
+        if self.child.is_some() || !snap.spend.has_polled_services {
+            return None;
+        }
+        let every = Duration::from_secs(cfg.budget.spend_read_every_mins * 60);
+        if every.is_zero() {
+            return None;
+        }
+        Some(match self.last {
+            Some(t) => every.saturating_sub(t.elapsed()),
+            None => Duration::ZERO,
+        })
+    }
+
+    fn tick(&mut self, cfg: &Config, snap: &Snapshot) {
+        self.reap();
+        if self.child.is_some() || !snap.spend.has_polled_services {
+            return;
+        }
+        let every = Duration::from_secs(cfg.budget.spend_read_every_mins * 60);
+        if every.is_zero() || self.last.is_some_and(|t| t.elapsed() < every) {
+            return;
+        }
+        self.last = Some(Instant::now());
+        let Ok(exe) = std::env::current_exe() else {
+            return;
+        };
+        self.child = std::process::Command::new(exe)
+            .args(["spend", "read", "--if-granted", "--quiet"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -774,6 +863,74 @@ pub fn toggle(cmd: &'static str, rest: &[String]) -> Result<i32> {
 
 #[cfg(not(unix))]
 pub fn toggle(_cmd: &'static str, _rest: &[String]) -> Result<i32> {
+    anyhow::bail!("tender-board is only supported on Linux Wayland");
+}
+
+#[cfg(unix)]
+pub fn open(rest: &[String]) -> Result<i32> {
+    use anyhow::Context;
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::net::UnixStream;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    let a = crate::args::Spec {
+        cmd: "open",
+        values: &[&["--tab"]],
+        repeatable: &[],
+        flags: &["--demo"],
+        max_positional: 0,
+    }
+    .parse(rest)?;
+    let tab = a.value("--tab");
+    if let Some(t) = tab
+        && !matches!(t, "overview" | "subscriptions" | "renewals" | "ledger")
+    {
+        return Err(crate::args::usage(format!(
+            "unknown tab `{t}` (overview, subscriptions, renewals, ledger)"
+        )));
+    }
+    let paths = Paths::from_env();
+    let demo = a.flag("--demo");
+    if !demo && let Ok(mut sock) = UnixStream::connect(paths.window_socket()) {
+        let msg = serde_json::json!({ "cmd": "present", "tab": tab });
+        writeln!(sock, "{msg}")?;
+        sock.set_read_timeout(Some(Duration::from_secs(2)))?;
+        let mut resp = String::new();
+        let _ = BufReader::new(sock).read_line(&mut resp);
+        return Ok(0);
+    }
+
+    let exe = board_exe().unwrap_or_else(|| PathBuf::from("tender-board"));
+    std::fs::create_dir_all(&paths.runtime_dir)?;
+    let log = std::fs::File::create(paths.window_log())?;
+    let mut command = Command::new(&exe);
+    command.arg("--window");
+    if demo {
+        command.arg("--demo");
+    }
+    if let Some(t) = tab {
+        command.args(["--tab", t]);
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log);
+    // SAFETY: setsid is async-signal-safe and touches nothing of ours.
+    unsafe {
+        command.pre_exec(|| {
+            libc::setsid();
+            Ok(())
+        });
+    }
+    command
+        .spawn()
+        .with_context(|| format!("spawning `{}`", exe.display()))?;
+    Ok(0)
+}
+
+#[cfg(not(unix))]
+pub fn open(_rest: &[String]) -> Result<i32> {
     anyhow::bail!("tender-board is only supported on Linux Wayland");
 }
 
