@@ -2,7 +2,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-dark.svg">
     <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-light.svg">
-    <img alt="Tender" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-dark.svg" height="64">
+    <img alt="Tender" src="https://raw.githubusercontent.com/Lamproom/brand/main/lockups/tender-dark.svg" height="48">
   </picture>
 </p>
 
@@ -12,37 +12,38 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/tender/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/tender?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.4)-ebcb8b" alt="Early, version 0.4">
+  <img src="https://img.shields.io/badge/status-early%20(0.7)-ebcb8b" alt="Early, version 0.7">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Tender's four fuel tanks show the first tank red and 16:05, when Antigravity's 5-hour image quota comes back, and in a terminal an agent says it will buy the capsule art on Gemini API Prepay instead. A click on the fuel tanks opens the Tender drawer: Antigravity 5h at 0 of about 107 until 16:05, Gemini API Prepay at $13.99 of $100, and ElevenLabs at 87,690 of 122,600 credits, over Lock API, +$25, Billing and Read balances. A click on Lock API locks paid calls: the tanks add LOCK, the drawer says paid API calls are locked and the button becomes Unlock API, and the agent's tender gen is refused with exit 5 before it buys anything. A click outside closes the drawer.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Tender's four fuel tanks show the first tank red and 16:05, when Antigravity's 5-hour image quota comes back, and in a terminal an agent says it will buy the capsule art on Gemini API Prepay instead. A click on the fuel tanks opens the Tender drawer: Antigravity 5h at 0 of about 107 until 16:05, Gemini API Prepay at $13.99 of $100, and ElevenLabs at 87,690 of 122,600 credits, over Lock API, +$25, Billing and Read balances. A click on Lock API locks paid calls: a violet bar crosses the tanks, the drawer says paid API calls are locked and the button becomes Unlock API, and the agent's tender gen is refused with exit 5 before it buys anything. A click outside closes the drawer.">
 </p>
 
 <!-- docs -->
 <p align="center"><a href="https://lamproom.github.io/tender/"><b>Docs</b></a>: setup, every command and every config key, on one page.</p>
 <!-- /docs -->
 
-Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local transcripts, wraps paid Gemini API Prepay image calls behind an image-only model allowlist and `broker` (`NANO_BANANA_API_KEY`), records exact per-call spend from API token metadata, tracks the monthly credits of other generation services and when each refills, and puts a Nord lamp + GTK4 layer-shell drawer in Waybar.
+Tender watches Antigravity's hidden 5-hour Nano Banana image quota from local transcripts, wraps paid Gemini API Prepay image calls behind an image-only model allowlist and `broker` (`NANO_BANANA_API_KEY`), records exact per-call spend from API token metadata, tracks the monthly credits of other generation services and when each refills, and puts a Nord lamp + GTK4 layer-shell drawer in your bar ([Gantry](https://github.com/Lamproom/gantry) or Waybar).
 
 ## Features
 
 - **Antigravity 5h fuel watch:** Scans `~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain/*/.system_generated/logs/transcript.jsonl` (and `~/.gemini/antigravity/brain`) with an mtime-cached parser to estimate remaining capacity, learn the real 5-hour cap from complete `429 QUOTA_EXHAUSTED` windows (persisted in `state.json`), and capture exact `quotaResetTimeStamp` values on cooldown.
 - **Ultra-first & image-only API wrapper (`tender gen`, `tender batch`):** Refuses paid API calls until Antigravity hits an actual `429` cooldown (unless `--allow-paid` is passed), restricts models to `gemini-nano-banana-2.1`, `gemini-3.1-flash-lite-image`, `gemini-3.1-flash-image`, and `gemini-3-pro-image`, and reads only `NANO_BANANA_API_KEY` via `broker exec --request`. `tender batch` submits async Gemini Batch API jobs at 50% off standard pricing on `gemini-nano-banana-2.1` and `gemini-3.1-flash-lite-image`.
-- **Exact Prepay & Cloud credit ledger:** Computes dollar cost from `usage` / `usageMetadata` and logs it before the image is decoded or written, so a paid call always shows up. Tracks scheduled `[cloud_credit]` monthly grants and manual `tender cloud-credit` grants in FEFO order (earliest expiry first), burning Cloud credit before Prepay cash while keeping Prepay protected. Every purchase is checked against remaining Cloud credit plus deposit together with calls in flight and batches not collected yet, and tender stops at the local cap, the kill-switch or `HTTP 402`.
+- **Exact Prepay & Cloud credit ledger:** Computes dollar cost from `usage` / `usageMetadata` and logs it before the image is decoded or written, so a paid call always shows up. Tracks scheduled `[cloud_credit]` monthly grants and manual `tender cloud-credit` grants in FEFO order (earliest expiry first), burning Cloud credit before Prepay cash while keeping Prepay protected. Every purchase is checked against remaining Cloud credit plus deposit together with calls in flight and batches not collected yet (the money shown as left already has those taken off), and tender stops at the local cap, the kill-switch or an exhausted balance. A call that is killed before its answer arrives is logged at its estimate.
 - **Paid images are not thrown away:** An image that can't be written goes to `~/.local/state/tender/recovered/`, an existing file is kept unless you pass `--overwrite`, and a batch stays collectable until every image in it is saved. A submit whose answer got lost is recorded, and `tender batch recover` finds the batch instead of buying it again.
 - **Monthly credits (`tender credits`):** Each `[credits.<name>]` table in `config.toml` is a subscription that refills on a day of the month. ElevenLabs and Meshy balances are read from their APIs through `broker` (`ELEVENLABS_API_KEY`, `MESHY_API_KEY`). Suno has no API keys, so tender signs in to it once in your browser (Log in on its card in the drawer, or `tender credits login suno`) and reads it with the others from then on. Any other service is reported with `tender credits set` by whoever just checked. Tender keeps every reading, spots refills (the balance rose), assumes the allowance is back once a reset passes unread, closes a cycle early when credits come back ahead of `reset_day`, flags a refill that is overdue, and suggests a new `reset_day` after two refills on another day. It never edits the config.
 - **Agent skill (`skills/tender/SKILL.md`):** Guides coding sessions to exhaust Ultra `image-generator` first, then route paid image jobs through `tender batch` (and single paid fallbacks through `tender gen`).
-- **Waybar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, or with `notify_mode = "full"` `credits-ready` while one has something left and `credits-spent` once all are, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service, opened by the Details button on its card); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
+- **Bar lamp + GTK4 drawer (`tender-board`):** One state at a time in the bar (`idle`, `ok`, `low`, `cooldown`, `api-active` in Nord orange, `api-critical` in Nord red, `credits-wait` when a credit service is empty and refills soon, `credits-out` when one is empty for longer than `credit_long_wait_days`, or with `notify_mode = "full"` `credits-ready` while one has something left and `credits-spent` once all are, plus `locked`, and `error` when its state can't be read). Click opens the anchored `bar-anchor` drawer (`Overview`, `Resets` and `Ledger`, plus a detail view per credit service, opened by the Details button on its card); middle-click toggles the API kill-switch; right-click opens AI Studio billing.
 
 ## Commands
 
 ```sh
-tender bar                                   # Waybar JSON stream
+tender bar                                   # JSON stream for Gantry or Waybar
 tender toggle [--center]                     # Toggle GTK4 drawer
 tender show [--center]                       # Open the drawer
+tender hide                                  # Close it if it is open
 tender status [--json]                       # Show 5h bucket + Prepay wallet
 tender gen [-p|--prompt] "..." -o out.png    # Paid Gemini API generation via broker
   [--model gemini-nano-banana-2.1] [--ref img.png]... [--aspect 1:1] [--size 1K] [--tag name] [--allow-paid] [--overwrite] [--dry-run]
@@ -74,7 +75,7 @@ tender record-spend <usd> --model <id>       # Log an external/manual API call
 tender ledger [--limit N] [--all] [--json]   # View recent API calls
 tender ledger --repair                       # Drop unreadable lines, keeping the original
 tender open-billing                          # Open https://aistudio.google.com/billing
-tender doctor                                # Check config, state, ledger, batches, broker and board
+tender doctor [--json]                       # Check config, state, ledger, batches, keys and board
 ```
 
 Exit codes: `0` done, `1` failed and nothing bought, `2` bad arguments, `3` bought but an image was refused or not saved, `4` outcome unknown (may have been bought), `5` refused by tender, `6` rate limited.
@@ -160,9 +161,11 @@ notify_exclude = ["antigravity"]  # services the lamp leaves out; the drawer sti
 
 **`empty`** warns when something runs out. Each empty service is listed with how long until it refills, the longest wait first. The lamp is red while one waits longer than `credit_long_wait_days`, and yellow when all of them refill sooner.
 
+The pictures here are the lamp in Waybar.
+
 ![Lamp in empty mode: EL 19d · SU 5d · ME 4d in red](docs/img/lamp-empty.png)
 
-**`full`** nudges you to use monthly credits before they reset. While every watched service is spent or on cooldown the lamp is the dim spark alone. Once one has something left, the spark gives way to a green pill, styled like the paid API one, listing what is left of each allowance (`SU 41/60`, the way the API pill shows `$16/$100`), the one that refills soonest first. The tooltip says when each refills.
+**`full`** nudges you to use monthly credits before they reset. While every watched service is spent or on cooldown the lamp is the dim spark alone. Once one has something left, the spark gives way to a green pill, styled like the paid API one, listing what is left of each allowance (`SU 41/60`, the way the API pill shows `$16/$100`), the one that refills soonest first. A `~` in front marks a balance that is old, assumed after a reset, or no longer readable. The tooltip says when each refills.
 
 ![Lamp in full mode with everything spent: the dim spark](docs/img/lamp-spent.png)
 
@@ -202,16 +205,20 @@ cargo build --workspace --release --locked
 install -Dm755 target/release/tender target/release/tender-board -t ~/.local/bin/
 ```
 
+## Gantry
+
+[Gantry](https://github.com/Lamproom/gantry) draws tender as fuel tanks, one per service, at the level of the meter that decides when it counts as empty. Each line of `tender bar` carries them as `tanks` (`label`, `fill` from 0 to 1, and `status`: `ok`, `low`, `out`, `stale` or `unknown`), and `locked` for the API kill switch.
+
 ## Waybar
 
 ```jsonc
 "custom/tender": {
-  "exec": "~/.local/bin/tender bar",
+  "exec": "tender bar",
   "restart-interval": 5,
   "return-type": "json",
-  "on-click": "~/.local/bin/tender toggle",
-  "on-click-middle": "~/.local/bin/tender lock-toggle",
-  "on-click-right": "~/.local/bin/tender open-billing",
+  "on-click": "tender toggle",
+  "on-click-middle": "tender lock-toggle",
+  "on-click-right": "tender open-billing",
   "tooltip": true
 }
 ```

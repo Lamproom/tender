@@ -50,17 +50,19 @@ Each output needs its own path ending in .png, .webp or .jpg, and an existing fi
 | 0 | done | |
 | 1 | failed, nothing bought | fix the cause, then retry |
 | 2 | bad arguments | fix the command |
-| 3 | bought, but an image was refused or not saved | read stderr: use the kept file, change the prompt, or fix the path and `tender batch collect <id>` again. Collecting again never bills twice |
+| 3 | bought, but an image was refused, lost or not saved | read stderr: use the kept file, change the prompt, or fix the path and `tender batch collect <id>` again. Collecting again never bills twice |
 | 4 | outcome unknown, may have been bought | for a batch run `tender batch recover`; for `gen` tell Nate before spending again |
 | 5 | refused by tender | see Guardrails |
 | 6 | rate limited | wait, then retry |
+
+A `gen` that is killed (a tool timeout, say) may still have been billed, so tender logs it at its estimate: give it at least 200 s, and treat a killed one like exit 4. `tender batch cancel` says when some images finished first; collect them.
 
 ## Guardrails
 
 - Default to `--size 1K`; request `2K` or `4K` only when the asset actually needs higher resolution.
 - Always pass `--tag <project-or-task>` so every ledger row is attributable.
 - If `tender` fails with `Antigravity Ultra 5h quota still has ...`, use Antigravity's `image-generator` instead (or pass `--allow-paid` only when explicitly appropriate).
-- Unlocking, top-ups, deposits, `tender cloud-credit add/set/clear`, `tender ledger --repair` and `tender batch discard --force` are Nate's to run. If `tender` fails with `API is locked by tender`, HTTP 402, the local deposit cap, or unreadable records, stop and ask.
+- Unlocking, top-ups, deposits, `tender cloud-credit add/set/clear`, `tender ledger --repair` and `tender batch discard --force` are Nate's to run. If `tender` fails with `API is locked by tender`, an exhausted or depleted balance (HTTP 402, or a 429 that says so), the local deposit cap, or unreadable records, stop and ask.
 - On Antigravity `image-generator` / `generate_image` HTTP 503 ("No capacity") or 429 quota errors, do not run tight retry loops: back off after 2 consecutive 503s, and switch to `tender batch submit` once an actual 429 cooldown is hit.
 
 ## Monthly credits (ElevenLabs, Suno, Meshy)

@@ -7,7 +7,7 @@ runs out and Tender's spark shows when it comes back; in a terminal an
 agent says it will buy the art on Gemini API Prepay instead. A click opens
 the drawer out of the spark: the 5h bucket on reset, the Prepay meter and
 ElevenLabs' monthly credits, over Lock API. A click on Lock API locks paid
-calls (the spark says LOCK, the drawer says so and offers Unlock API), and
+calls (a violet bar crosses the tanks, the drawer says so and offers Unlock API), and
 the agent's `tender gen` is refused before it buys anything. A click
 outside closes the drawer.
 
@@ -116,13 +116,13 @@ LEDGER = replace(HELD, tab="Ledger", ledger=(
 def status_of(lamp: str) -> str:
     """drawer.rs status_of: the shared state color for a lamp class."""
     return {"ok": "frost", "credits-ready": "go", "low": "caution", "cooldown": "caution", "credits-wait": "caution",
-            "api-active": "caution", "error": "stop", "api-critical": "stop", "credits-out": "stop",
+            "api-active": "burn", "error": "stop", "api-critical": "stop", "credits-out": "stop",
             "locked": "violet"}.get(lamp, "idle")
 
 
 def header(d: Desk) -> kit.Box:
     """widgets::Header with Tender's spark in the lamp (Board::new)."""
-    st = status_of(d.lamp)
+    st = "violet" if d.locked else status_of(d.lamp)
     sub = f"Generation fuel {DOT} {len(d.services) + 1} services" if d.services else f"NB2 included + {MODEL_SHORT} Prepay"
     who = kit.VBox([kit.Label("TENDER", "brand"), kit.Label(sub, "sub", ellipsize=True)], 0, hexpand=True,
                    valign="center")
@@ -142,11 +142,11 @@ def banners(d: Desk) -> list:
     """Board::render_banners: the lock, then the paid API line."""
     out = []
     if d.locked:
-        out.append(wrapped("Paid API calls are LOCKED by tender. Middle-click Waybar or click Unlock API to allow "
+        out.append(wrapped("Paid API calls are LOCKED by tender. Middle-click the lamp or click Unlock API to allow "
                            "`tender gen`.", "banner"))
     if d.active:
         out.append(wrapped(f"Paid Gemini API active ({MODEL}): ${d.spent:.2f} of ${DEPOSIT:.2f} Prepay spent.",
-                           "banner caution"))
+                           "banner burn"))
     return out
 
 
@@ -221,10 +221,10 @@ def panel(d: Desk) -> kit.Drawn:
     body = [kit.VBox(content, 10)]
     if d.tab == "Overview":
         lock = kit.Button("Unlock API" if d.locked else "Lock API",
-                          "violet" if d.locked else "caution" if d.active else "", hexpand=True, spot="action:lock")
+                          "violet" if d.locked else "burn" if d.active else "", hexpand=True, spot="action:lock")
         body.append(kit.actions([lock] + [kit.Button(t, hexpand=True, spot=f"action:{k}") for k, t in
                                           (("topup", "+$25"), ("billing", "Billing"), ("read", "Read balances"))]))
-    footer = kit.footer([("1-3", "tabs"), ("r", "read balances"), ("l", "lock"), ("Esc", "close")])
+    footer = kit.footer([("1-3", "tabs"), ("r", "read"), ("l", "lock"), ("Esc", "close")])
     return kit.Panel(LOOK, "tender", DRAWER_W, [header(d), kit.tabs(["Overview", "Resets", "Ledger"], d.tab),
                                                  kit.VBox(body, 10), footer], spacing=10).draw()
 
@@ -273,7 +273,7 @@ ALT = (
     "Antigravity's 5-hour image quota comes back, and in a terminal an agent says it will buy the capsule art on "
     "Gemini API Prepay instead. A click on the fuel tanks opens the Tender drawer: Antigravity 5h at 0 of about 107 "
     "until 16:05, Gemini API Prepay at $13.99 of $100, and ElevenLabs at 87,690 of 122,600 credits, over Lock "
-    "API, +$25, Billing and Read balances. A click on Lock API locks paid calls: the tanks add LOCK, the drawer "
+    "API, +$25, Billing and Read balances. A click on Lock API locks paid calls: a violet bar crosses the tanks, the drawer "
     "says paid API calls are locked and the button becomes Unlock API, and the agent's tender gen is refused "
     "with exit 5 before it buys anything. A click outside closes the drawer."
 )
@@ -326,8 +326,8 @@ y = block(y, ["\u25cf Antigravity's image quota is on reset until",
 y = block(y, ["$ tender gen --tag capsule -o capsule.png \\",
               '    -p "a lantern over a frozen harbor, key art"'], FROST, [(GEN, RESET)])
 # guard.rs's refusal, as main.rs prints it.
-y = block(y, ["error: API is locked by tender. Stop and ask the owner to unlock it (Waybar "
-              "middle-click, or Unlock API in the drawer)."], STOP, [(REFUSED, RESET)], soft=True) + 10
+y = block(y, ["error: API is locked by tender. Stop and ask the o"
+              "wner to unlock it (middle-click the lamp, or Unlock API in the drawer)."], STOP, [(REFUSED, RESET)], soft=True) + 10
 block(y, ["\u25cf Tender refused it (exit 5) and nothing was",
           "  bought. I'll wait for 16:05 and use the",
           "  included quota."], DIM, [(REFUSED + 0.5, RESET)])
