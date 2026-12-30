@@ -15,7 +15,7 @@ repository = "https://github.com/Lamproom/tender"
 authors = ["Nathaniel Inman"]
 
 [workspace.dependencies]
-bar-anchor = { git = "https://github.com/Lamproom/bar-anchor", tag = "v0.8.0" }
+bar-anchor = { git = "https://github.com/Lamproom/bar-anchor", tag = "v0.14.0" }
 anyhow = "1"
 async-channel = "2"
 base64 = "0.22"
