@@ -133,8 +133,10 @@ impl Paths {
         self.runtime_dir.join("board.log")
     }
 
+    /// Calls in flight. Kept with the ledger, not in the runtime directory, so every process that
+    /// spends from this wallet sees them whatever its environment.
     pub fn active_dir(&self) -> PathBuf {
-        self.runtime_dir.join("active")
+        self.state_dir.join("active")
     }
 
     pub fn brain_dirs(&self, extra: &[String]) -> Vec<PathBuf> {

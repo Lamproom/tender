@@ -657,11 +657,16 @@ fn cancel(rest: &[String]) -> Result<i32> {
         match cancel_batch(&ctx, &client, id) {
             Ok(job) => {
                 let what = if is_succeeded_state(&job.state) {
-                    "finished before it could be cancelled; collect it"
+                    "finished before it could be cancelled; collect it".to_string()
+                } else if job.is_outstanding() && is_failed_like_state(&job.state) {
+                    format!(
+                        "stopped, but some images finished first; run `tender batch collect {}`",
+                        job.short_id
+                    )
                 } else if is_failed_like_state(&job.state) {
-                    "stopped"
+                    "stopped".to_string()
                 } else {
-                    "cancel requested, not confirmed yet; check `tender batch status`"
+                    "cancel requested, not confirmed yet; check `tender batch status`".to_string()
                 };
                 failures += i32::from(!job.state.ends_with("_CANCELLED"));
                 if !a.flag("--json") {

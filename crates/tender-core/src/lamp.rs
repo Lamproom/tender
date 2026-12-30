@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{ANTIGRAVITY, AlertOn, Config, NotifyMode};
 use crate::credits::{
-    Empty, Freshness, Outage, compact, format_wait, format_when, outages, thousands,
+    Empty, Freshness, Outage, ServiceView, compact, format_wait, format_when, outages, thousands,
 };
 use crate::ledger::WalletSummary;
 use crate::snapshot::Snapshot;
@@ -14,12 +14,79 @@ use crate::snapshot::Snapshot;
 pub const SPARK: &str = "\u{f0ae2}";
 pub const RESET_GLYPH: &str = "\u{f0450}";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// One service as a fuel tank, for a bar that draws them (Gantry).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tank {
+    pub label: String,
+    /// 0 to 1, of the meter that decides when this service counts as empty.
+    pub fill: f64,
+    /// `ok`, `low`, `out`, `stale` (an old or assumed reading) or `unknown` (nothing to draw).
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Lamp {
     pub text: String,
     pub alt: String,
     pub class: String,
     pub tooltip: String,
+    #[serde(default)]
+    pub tanks: Vec<Tank>,
+    /// The API kill switch, whatever else the lamp is saying.
+    #[serde(default)]
+    pub locked: bool,
+}
+
+/// Antigravity first, then every configured credit service in drawer order.
+fn tanks(snap: &Snapshot, cfg: &Config) -> Vec<Tank> {
+    let tank = |label: String, fill: f64, status: &str| Tank {
+        label,
+        fill: (fill.clamp(0.0, 1.0) * 1000.0).round() / 1000.0,
+        status: status.into(),
+    };
+    let share = |left: Option<u64>, limit: Option<u64>| match (left, limit) {
+        (Some(l), Some(m)) if m > 0 => Some(l as f64 / m as f64),
+        _ => None,
+    };
+    let low = f64::from(cfg.low_threshold_pct) / 100.0;
+    let agy = &snap.agy;
+    let mut out = vec![if agy.on_cooldown {
+        tank("AG".into(), 0.0, "out")
+    } else if agy.exceeded_estimate {
+        // Past the estimate and still going: nobody knows how much is left.
+        tank("AG".into(), 0.0, "low")
+    } else {
+        let fill = f64::from(agy.remaining) / f64::from(agy.estimated_cap.max(1));
+        let is_low = agy.used > 0 && agy.is_low(cfg.low_threshold_pct);
+        tank("AG".into(), fill, if is_low { "low" } else { "ok" })
+    }];
+    for v in &snap.credits {
+        let on = cfg
+            .credits
+            .get(&v.key)
+            .map(|c| c.alert_on)
+            .unwrap_or_default();
+        let credits = share(v.left, v.limit).filter(|_| on.credits());
+        let downloads = share(v.dl_left, v.dl_limit).filter(|_| on.downloads());
+        let fill = match (credits, downloads) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        out.push(match fill {
+            _ if v.freshness == Freshness::Unknown => tank(v.abbr(), 0.0, "unknown"),
+            _ if v.empty.is_some() => tank(v.abbr(), 0.0, "out"),
+            None => tank(v.abbr(), 0.0, "unknown"),
+            Some(f) if f <= low => tank(v.abbr(), f, "low"),
+            Some(f) if approx(v) => tank(v.abbr(), f, "stale"),
+            Some(f) => tank(v.abbr(), f, "ok"),
+        });
+    }
+    out
+}
+
+/// The balance is old, assumed after a reset, or can no longer be read.
+fn approx(v: &ServiceView) -> bool {
+    matches!(v.freshness, Freshness::Stale | Freshness::Assumed) || v.signed_out
 }
 
 pub fn format_local_hhmm(ts: DateTime<Utc>) -> String {
@@ -199,6 +266,7 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
             _ => "an unknown day".into(),
         };
         let ready = v.empty.is_none();
+        let about = if approx(v) { "~" } else { "" };
         let what = match v.empty {
             Some(Empty::Downloads) => format!("{} downloads", v.name),
             _ => v.name.clone(),
@@ -220,7 +288,7 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
                 ready,
                 wait_secs: wait,
                 tag: Some(format!(
-                    "{} {}{}",
+                    "{} {about}{}{}",
                     v.abbr(),
                     left.map(compact).unwrap_or_else(|| "?".into()),
                     limit
@@ -228,7 +296,7 @@ pub fn fuel(snap: &Snapshot, cfg: &Config, now: DateTime<Utc>) -> Vec<Fuel> {
                         .unwrap_or_default()
                 )),
                 line: format!(
-                    "{}: {} {unit} left, refills in {wait_str}",
+                    "{}: {about}{} {unit} left, refills in {wait_str}",
                     v.name,
                     left.map(thousands).unwrap_or_else(|| "?".into())
                 ),
@@ -355,14 +423,19 @@ impl Lamp {
         let has_cloud = wallet.cloud_credit_remaining_usd > 0.0
             || wallet.cloud_credit_spent_usd > 0.0
             || wallet.next_cloud_credit_at.is_some();
+        let held = if wallet.activity.reserved_usd > 0.0 {
+            format!(", ${:.2} reserved", wallet.activity.reserved_usd)
+        } else {
+            String::new()
+        };
         let api_tip = if wallet.exhausted_402 {
             format!(
-                "Gemini API Prepay: EXHAUSTED (HTTP 402) · ${:.2} / ${:.2} · {lock_word}",
+                "Gemini API Prepay: EXHAUSTED · ${:.2} / ${:.2} · {lock_word}",
                 wallet.spent_usd, wallet.total_budget_usd
             )
         } else if has_cloud {
             format!(
-                "Gemini API ({}): ${:.2} left (${:.2} Cloud credit + ${:.2} Prepay) · {lock_word}",
+                "Gemini API ({}): ${:.2} left (${:.2} Cloud credit + ${:.2} Prepay{held}) · {lock_word}",
                 cfg.default_model,
                 wallet.remaining_usd,
                 wallet.cloud_credit_remaining_usd,
@@ -370,7 +443,7 @@ impl Lamp {
             )
         } else {
             format!(
-                "Gemini API Prepay ({}): ${:.2} / ${:.2} ({:.0}% used, ${:.2} left) · {lock_word}",
+                "Gemini API Prepay ({}): ${:.2} / ${:.2} ({:.0}% used, ${:.2} left{held}) · {lock_word}",
                 cfg.default_model,
                 wallet.spent_usd,
                 wallet.deposit_usd,
@@ -461,6 +534,8 @@ impl Lamp {
             alt: level.class().to_string(),
             class: level.class().to_string(),
             tooltip,
+            tanks: tanks(snap, cfg),
+            locked: wallet.api_locked,
         }
     }
 
@@ -473,6 +548,9 @@ impl Lamp {
             tooltip: format!(
                 "Tender - cannot read its state\n{err:#}\nPaid calls are refused until this is fixed (`tender doctor`)"
             ),
+            // No tanks: there is nothing true to draw.
+            tanks: Vec::new(),
+            locked: false,
         }
     }
 
@@ -725,6 +803,7 @@ mod tests {
                 ),
                 plan: None,
             },
+            None,
         );
         let c = CreditConfig {
             name: Some(name.into()),
@@ -795,5 +874,44 @@ mod tests {
             "{}",
             cloud_lamp.tooltip
         );
+    }
+
+    #[test]
+    fn tanks_follow_the_meter_that_counts_and_the_lock_always_shows() {
+        let mut cfg = Config::default();
+        let mut snap = base();
+        cfg.credits.insert(
+            "x".into(),
+            crate::config::CreditConfig {
+                alert_on: AlertOn::Downloads,
+                ..Default::default()
+            },
+        );
+        let mut suno = full_service("Suno", 6);
+        (suno.dl_left, suno.dl_limit) = (Some(30), Some(60));
+        snap.credits.push(suno);
+        snap.wallet.api_locked = true;
+        snap.wallet.api_active = true;
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert!(lamp.locked);
+        let su = &lamp.tanks[1];
+        assert_eq!(
+            (su.label.as_str(), su.fill, su.status.as_str()),
+            ("SU", 0.5, "ok")
+        );
+
+        snap.credits[0].empty = Some(Empty::Downloads);
+        assert_eq!(Lamp::build(&snap, &cfg, Utc::now()).tanks[1].status, "out");
+        snap.credits[0].empty = None;
+        snap.credits[0].freshness = Freshness::Stale;
+        cfg.notify_mode = NotifyMode::Full;
+        let lamp = Lamp::build(&snap, &cfg, Utc::now());
+        assert_eq!(lamp.tanks[1].status, "stale");
+        let fuel = fuel(&snap, &cfg, Utc::now());
+        assert!(
+            fuel.iter().any(|f| f.tag.as_deref() == Some("SU ~30/60")),
+            "{fuel:?}"
+        );
+        assert!(Lamp::error(&anyhow::anyhow!("x")).tanks.is_empty());
     }
 }

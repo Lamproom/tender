@@ -7,7 +7,7 @@ use chrono::Utc;
 use crate::Ctx;
 use crate::antigravity::{AntigravityStatus, TranscriptScanner, scan_and_sync};
 use crate::error::{Kind, coded};
-use crate::ledger::{ActiveGuard, State, sync_cloud_credits};
+use crate::ledger::{ActiveGuard, LedgerEntry, State, sync_cloud_credits};
 use crate::snapshot::{activity, load_wallet};
 
 /// What is about to be bought.
@@ -48,21 +48,38 @@ pub fn check_ultra_guard(agy: &AntigravityStatus, allow_paid: bool) -> Result<()
     Ok(())
 }
 
-fn check_wallet(ctx: &Ctx, buy: &Purchase) -> Result<()> {
-    let refuse = |msg: String| Err(coded(Kind::Refused, msg));
+fn refuse<T>(msg: String) -> Result<T> {
+    Err(coded(Kind::Refused, msg))
+}
+
+/// The two switches that stop every purchase at once.
+fn check_switches(ctx: &Ctx) -> Result<State> {
     let state = State::load(&ctx.paths.state_file(), &ctx.cfg)?;
     if state.api_locked {
         return refuse(
-            "API is locked by tender. Stop and ask the owner to unlock it (Waybar middle-click, or Unlock API in the drawer)."
+            "API is locked by tender. Stop and ask the owner to unlock it (middle-click the lamp, or Unlock API in the drawer)."
                 .into(),
         );
     }
     if state.exhausted_402_at.is_some() {
         return refuse(
-            "Gemini API Prepay balance exhausted (HTTP 402). Stop and ask the owner to add credits and record the top-up."
+            "Google says the Gemini API Prepay balance is exhausted. Stop and ask the owner to add credits and record the top-up."
                 .into(),
         );
     }
+    Ok(state)
+}
+
+/// Run `commit`, the last step before a purchase goes out, unless the API was locked or found
+/// exhausted since the reservation. A lock made after this returns is too late to stop it.
+pub fn recheck_then<R>(ctx: &Ctx, commit: impl FnOnce() -> Result<R>) -> Result<R> {
+    let _lock = State::lock(&ctx.paths.state_file())?;
+    check_switches(ctx)?;
+    commit()
+}
+
+fn check_wallet(ctx: &Ctx, buy: &Purchase) -> Result<()> {
+    let state = check_switches(ctx)?;
     if buy.max_item_usd > ctx.cfg.max_single_call_usd {
         return refuse(format!(
             "one image is estimated at ${:.3}, above max_single_call_usd (${:.3})",
@@ -84,11 +101,12 @@ fn check_wallet(ctx: &Ctx, buy: &Purchase) -> Result<()> {
             act.batches_unreadable
         ));
     }
-    if act.reserved_usd + buy.est_usd > wallet.remaining_usd + 1e-9 {
+    let unspent = wallet.cloud_credit_remaining_usd + wallet.prepay_remaining_usd;
+    if act.reserved_usd + buy.est_usd > unspent + 1e-9 {
         if wallet.cloud_credit_remaining_usd > 0.0 {
             return refuse(format!(
                 "this would pass the local Gemini API budget: ${:.2} left (${:.2} Cloud credit + ${:.2} Prepay), with ${:.2} reserved and ~${:.2} for this. Stop and ask the owner to top up.",
-                wallet.remaining_usd,
+                unspent,
                 wallet.cloud_credit_remaining_usd,
                 wallet.prepay_remaining_usd,
                 act.reserved_usd,
@@ -121,14 +139,17 @@ pub fn check(ctx: &Ctx, buy: &Purchase) -> Result<()> {
 
 /// Every check again, then set the estimate aside under the state lock, so two processes cannot
 /// both spend the last of the deposit. Hold the guard until the real cost is in the ledger.
-pub fn reserve(ctx: &Ctx, buy: &Purchase) -> Result<ActiveGuard> {
+///
+/// `call` is the ledger row for a purchase that goes out as soon as this returns: whoever finds
+/// this process dead logs it at the estimate. Pass `None` while nothing has been bought yet.
+pub fn reserve(ctx: &Ctx, buy: &Purchase, call: Option<LedgerEntry>) -> Result<ActiveGuard> {
     if !buy.allow_paid {
         check_ultra_guard(&scan_antigravity_now(ctx), false)?;
     }
     sync_credits_before_check(ctx);
     let _lock = State::lock(&ctx.paths.state_file())?;
     check_wallet(ctx, buy)?;
-    ActiveGuard::acquire(&ctx.paths.active_dir(), buy.est_usd)
+    ActiveGuard::acquire(&ctx.paths.active_dir(), buy.est_usd, call)
 }
 
 #[cfg(test)]
@@ -136,7 +157,7 @@ mod tests {
     use super::*;
     use crate::batch::job::{BatchJobRecord, save_job_atomic};
     use crate::error::kind_of;
-    use crate::ledger::{LedgerEntry, append_ledger_entry};
+    use crate::ledger::append_ledger_entry;
     use crate::testing::TempDir;
 
     fn ctx(dir: &TempDir) -> Ctx {
@@ -156,7 +177,7 @@ mod tests {
 
     fn refused(ctx: &Ctx, b: &Purchase) -> bool {
         let a = check(ctx, b).err().and_then(|e| kind_of(&e));
-        let r = reserve(ctx, b).err().and_then(|e| kind_of(&e));
+        let r = reserve(ctx, b, None).err().and_then(|e| kind_of(&e));
         assert_eq!(a, r, "the free check and the reservation disagree");
         a == Some(Kind::Refused)
     }
@@ -197,7 +218,7 @@ mod tests {
         .unwrap();
         assert!(refused(&c, &buy(0.61)), "spend");
 
-        let held = reserve(&c, &buy(0.3)).unwrap();
+        let held = reserve(&c, &buy(0.3), None).unwrap();
         assert!(refused(&c, &buy(0.31)), "in-flight call");
         drop(held);
 
@@ -217,7 +238,7 @@ mod tests {
             let handles: Vec<_> = (0..12)
                 .map(|_| {
                     s.spawn(|| {
-                        let g = reserve(&c, &buy(0.3)).ok();
+                        let g = reserve(&c, &buy(0.3), None).ok();
                         std::thread::sleep(std::time::Duration::from_millis(200));
                         usize::from(g.is_some())
                     })
@@ -251,7 +272,7 @@ mod tests {
 
         std::fs::write(c.paths.state_file(), "{").unwrap();
         assert!(check(&c, &buy(0.04)).is_err());
-        assert!(reserve(&c, &buy(0.04)).is_err());
+        assert!(reserve(&c, &buy(0.04), None).is_err());
     }
 
     #[test]
@@ -299,6 +320,7 @@ mod tests {
                 expires_at: None,
                 source: "manual".into(),
                 note: None,
+                month: None,
             });
         });
         // Total budget is $3.00 ($2.00 Cloud credit + $1.00 Prepay).

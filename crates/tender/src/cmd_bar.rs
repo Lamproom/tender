@@ -5,6 +5,7 @@ use chrono::Utc;
 use std::io::Write;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
+use tender_core::batch::job::archive_finished;
 use tender_core::config::Config;
 use tender_core::lamp::Lamp;
 use tender_core::paths::Paths;
@@ -48,6 +49,9 @@ fn emit(out: &mut impl Write, last_line: &mut String, lamp: Lamp) -> bool {
     }
     true
 }
+
+#[cfg(target_os = "linux")]
+const TRANSCRIPT_SETTLE: Duration = Duration::from_millis(250);
 
 #[cfg(target_os = "linux")]
 mod watch {
@@ -96,6 +100,14 @@ mod watch {
     }
 
     impl Events {
+        /// Only an agent writing its transcript, which happens many times a second.
+        pub fn only_transcript(&self) -> bool {
+            self.transcript_changed
+                && !self.state_changed
+                && !self.force_sweep
+                && self.new_sessions.is_empty()
+        }
+
         pub fn needs_rebuild(&self) -> bool {
             self.state_changed
                 || self.transcript_changed
@@ -376,15 +388,10 @@ mod watch {
                                     ev.transcript_changed = true;
                                 }
                             }
-                            Rule::BatchesDir => {
+                            Rule::BatchesDir | Rule::ActiveDir => {
                                 if !hidden
                                     && Path::new(name).extension() == Some(OsStr::new("json"))
                                 {
-                                    ev.state_changed = true;
-                                }
-                            }
-                            Rule::ActiveDir => {
-                                if !hidden {
                                     ev.state_changed = true;
                                 }
                             }
@@ -506,6 +513,7 @@ pub fn bar(rest: &[String]) -> Result<i32> {
     let mut reader = CreditReader::default();
     let mut out = std::io::stdout().lock();
     let mut cache = SnapshotCache::new();
+    archive_finished(&paths.batches_dir());
     let mut last_line = String::new();
 
     #[cfg(target_os = "linux")]
@@ -549,6 +557,8 @@ pub fn bar(rest: &[String]) -> Result<i32> {
                 break;
             }
 
+            // Set by a transcript write: the rebuild waits for the rest of the burst.
+            let mut settle: Option<Instant> = None;
             loop {
                 let due = last_state
                     .as_ref()
@@ -560,6 +570,12 @@ pub fn bar(rest: &[String]) -> Result<i32> {
                     Utc::now(),
                     last_check,
                 );
+                let wait = settle.map_or(wait, |at| {
+                    wait.min(at.saturating_duration_since(Instant::now()))
+                });
+                if settle.is_some_and(|at| Instant::now() >= at) {
+                    break;
+                }
                 match inotify.wait(wait) {
                     Some(true) => return Ok(0),
                     Some(false) => {
@@ -581,7 +597,9 @@ pub fn bar(rest: &[String]) -> Result<i32> {
                             synced_brains = brains;
                             synced_logs = logs;
                         }
-                        if ev.needs_rebuild() {
+                        if ev.only_transcript() {
+                            settle.get_or_insert_with(|| Instant::now() + TRANSCRIPT_SETTLE);
+                        } else if ev.needs_rebuild() {
                             break;
                         }
                     }
@@ -703,7 +721,7 @@ pub fn toggle(cmd: &'static str, rest: &[String]) -> Result<i32> {
         cmd,
         values: &[],
         repeatable: &[],
-        flags: &["--center"],
+        flags: if cmd == "hide" { &[] } else { &["--center"] },
         max_positional: 0,
     }
     .parse(rest)?;
@@ -723,6 +741,10 @@ pub fn toggle(cmd: &'static str, rest: &[String]) -> Result<i32> {
         BufReader::new(sock)
             .read_line(&mut resp)
             .context("tender-board is running but not answering (`pkill tender-board`)")?;
+        return Ok(0);
+    }
+    if cmd == "hide" {
+        // No drawer process, so nothing to hide.
         return Ok(0);
     }
 

@@ -19,9 +19,10 @@ const USAGE: &str = "\
 tender: generation fuel gauge (Nano Banana quota, Prepay, monthly credits) and Prepay API dispenser
 
 Usage:
-  tender bar                      Waybar custom module (prints JSON lines on changes)
+  tender bar                      Bar module for Gantry or Waybar (prints JSON lines on changes)
   tender toggle [--center]        Open or close the tender-board drawer
   tender show [--center]          Open the tender-board drawer
+  tender hide                     Close the drawer if it is open
   tender gen [-p|--prompt] <text> -o|--out <path> [--model <id>] [--ref <img_path>]...
              [--aspect 1:1] [--size 1K] [--tag <label>] [--allow-paid] [--overwrite]
              [--dry-run] [--json]
@@ -74,7 +75,7 @@ Usage:
                                   Show recent API calls in the ledger
   tender ledger --repair          Drop unreadable ledger lines (keeps the original)
   tender open-billing             Open Google AI Studio billing in default browser
-  tender doctor                   Verify config, state, ledger, batches, broker and board
+  tender doctor [--json]          Verify config, state, ledger, batches, keys and board
   tender --version
 
 Exit codes:
@@ -116,6 +117,7 @@ fn run(args: &[String]) -> Result<i32> {
         "bar" => cmd_bar::bar(rest),
         "toggle" => cmd_bar::toggle("toggle", rest),
         "show" => cmd_bar::toggle("show", rest),
+        "hide" => cmd_bar::toggle("hide", rest),
         "gen" => cmd_gen::run(rest),
         "batch" => cmd_batch::run(rest),
         "status" => cmd_wallet::status(rest),

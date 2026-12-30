@@ -597,18 +597,28 @@ fn broker_has_key() -> Result<bool> {
 }
 
 pub fn doctor(rest: &[String]) -> Result<i32> {
-    none("doctor", rest)?;
+    let a = Spec {
+        cmd: "doctor",
+        values: &[],
+        repeatable: &[],
+        flags: &["--json"],
+        max_positional: 0,
+    }
+    .parse(rest)?;
     let ctx = Ctx::from_env()?;
-    let mut failures = 0u32;
-    let mut line = |ok: bool, label: &str, text: String| {
-        failures += u32::from(!ok);
-        say!("{label:<8}{}{text}", if ok { "" } else { "PROBLEM: " });
+    // `info` is something optional that isn't here; only what is set up and broken is a `fail`.
+    let mut checks: Vec<(&'static str, &'static str, String)> = Vec::new();
+    const OK: &str = "ok";
+    const INFO: &str = "info";
+    const FAIL: &str = "fail";
+    let mut line = |level: &'static str, name: &'static str, text: String| {
+        checks.push((level, name, text));
     };
     let p = &ctx.paths;
 
     line(
-        true,
-        "config:",
+        OK,
+        "config",
         format!(
             "{} ({})",
             p.config_file().display(),
@@ -621,8 +631,8 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
     );
     match State::load(&p.state_file(), &ctx.cfg) {
         Ok(s) => line(
-            true,
-            "state:",
+            OK,
+            "state",
             format!(
                 "{} ({}, deposit ${:.2})",
                 p.state_file().display(),
@@ -634,47 +644,47 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
                 s.deposit_usd
             ),
         ),
-        Err(e) => line(false, "state:", format!("{e:#}")),
+        Err(e) => line(FAIL, "state", format!("{e:#}")),
     }
     match Ledger::load(&p.ledger_file()) {
         Ok(l) if l.bad_lines.is_empty() => line(
-            true,
-            "ledger:",
+            OK,
+            "ledger",
             format!("{} ({} rows)", p.ledger_file().display(), l.entries.len()),
         ),
         Ok(l) => line(
-            false,
-            "ledger:",
+            FAIL,
+            "ledger",
             format!(
                 "unreadable lines {:?}; run `tender ledger --repair`",
                 l.bad_lines
             ),
         ),
-        Err(e) => line(false, "ledger:", format!("{e:#}")),
+        Err(e) => line(FAIL, "ledger", format!("{e:#}")),
     }
     let (jobs, bad) = load_all_jobs(&p.batches_dir());
     let lost = unresolved_submits(&ctx);
     if bad.is_empty() && lost.is_empty() {
         let open = outstanding_jobs(&p.batches_dir()).len();
         line(
-            true,
-            "batches:",
-            format!(" {} tracked, {open} outstanding", jobs.len()),
+            OK,
+            "batches",
+            format!("{} tracked, {open} outstanding", jobs.len()),
         );
     }
     for b in &bad {
         line(
-            false,
-            "batches:",
-            format!(" unreadable record {}; fix it or move it away", b.display()),
+            FAIL,
+            "batches",
+            format!("unreadable record {}; fix it or move it away", b.display()),
         );
     }
     for j in &lost {
         line(
-            false,
-            "batches:",
+            FAIL,
+            "batches",
             format!(
-                " {} has an unknown outcome; run `tender batch recover {}`",
+                "{} has an unknown outcome; run `tender batch recover {}`",
                 j.short_id, j.short_id
             ),
         );
@@ -684,13 +694,13 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
     let missing: Vec<_> = brains.iter().filter(|d| !d.is_dir()).collect();
     if brains.is_empty() {
         line(
-            false,
-            "brains:",
-            "none found (checked ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain and ~/.gemini/antigravity/brain)"
+            INFO,
+            "brains",
+            "no Antigravity transcripts (checked ~/.t3/userdata/providers/antigravity/*/antigravity-acp/brain and ~/.gemini/antigravity/brain)"
                 .into(),
         );
     } else if !missing.is_empty() {
-        line(false, "brains:", format!("not a directory: {missing:?}"));
+        line(FAIL, "brains", format!("not a directory: {missing:?}"));
     } else {
         let mut st_for_scan = State::load(&p.state_file(), &ctx.cfg).unwrap_or_default();
         let st = scan_and_sync(
@@ -705,8 +715,8 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
             CapSource::Default => "default",
         };
         line(
-            true,
-            "brains:",
+            OK,
+            "brains",
             format!(
                 "{} dir(s), {} recent transcript(s), used={}/~{} ({src})",
                 brains.len(),
@@ -732,8 +742,8 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
             None => String::new(),
         };
         line(
-            true,
-            "cloud-credit:",
+            OK,
+            "cloud-credit",
             format!(
                 "${rem:.2} left across {} active grant(s){next}",
                 active.len()
@@ -741,14 +751,31 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
         );
     }
 
-    match broker_has_key() {
-        Ok(true) => line(true, "broker:", "NANO_BANANA_API_KEY present".into()),
-        Ok(false) => line(false, "broker:", "NANO_BANANA_API_KEY is missing".into()),
-        Err(e) => line(false, "broker:", format!("{e:#}")),
+    if crate::broker::has_key() {
+        line(
+            OK,
+            "image key",
+            "NANO_BANANA_API_KEY is in the environment".into(),
+        );
+    } else {
+        match broker_has_key() {
+            Ok(true) => line(OK, "image key", "broker has NANO_BANANA_API_KEY".into()),
+            Ok(false) => line(
+                INFO,
+                "image key",
+                "broker has no NANO_BANANA_API_KEY, so `tender gen` and `tender batch` cannot buy"
+                    .into(),
+            ),
+            Err(e) => line(
+                INFO,
+                "image key",
+                format!("{e:#}, so `tender gen` needs NANO_BANANA_API_KEY in the environment"),
+            ),
+        }
     }
     let (credit_views, _, credit_problems) = tender_core::snapshot::load_credits(&ctx, Utc::now());
     for p in &credit_problems {
-        line(false, "credits:", format!(" {p}"));
+        line(FAIL, "credits", p.to_string());
     }
     let listed = crate::broker::secrets().unwrap_or_default();
     for v in &credit_views {
@@ -756,25 +783,24 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
         let reach = match tender_core::credits::access(&v.reader) {
             Some(Access::Login) if v.signed_out => {
                 line(
-                    false,
-                    "credits:",
+                    FAIL,
+                    "credits",
                     format!(
-                        " {}: not signed in: run `tender credits login {}`",
+                        "{}: not signed in: run `tender credits login {}`",
                         v.key, v.key
                     ),
                 );
                 continue;
             }
             Some(Access::Login) => "read with tender's sign-in".into(),
+            Some(Access::Key(env)) if std::env::var(env).is_ok_and(|v| !v.trim().is_empty()) => {
+                format!("read with {env} from the environment")
+            }
             Some(Access::Key(env)) if listed.iter().any(|(n, _)| n == env) => {
                 format!("read with {env}")
             }
             Some(Access::Key(env)) => {
-                line(
-                    false,
-                    "credits:",
-                    format!(" {}: broker has no {env}", v.key),
-                );
+                line(FAIL, "credits", format!("{}: no {env}", v.key));
                 continue;
             }
             None => "reported with `tender credits set`".into(),
@@ -783,21 +809,30 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
             tender_core::credits::ResetSource::Unknown => "reset day not set".to_string(),
             s => format!("resets {:?}", s).to_lowercase(),
         };
-        line(true, "credits:", format!(" {} ({reach}, {day})", v.key));
+        line(OK, "credits", format!("{} ({reach}, {day})", v.key));
     }
 
     #[cfg(target_os = "linux")]
     match crate::cmd_bar::board_exe() {
-        Some(p) => line(true, "board:", p.display().to_string()),
+        Some(p) => line(OK, "board", p.display().to_string()),
         None => line(
-            false,
-            "board:",
+            FAIL,
+            "board",
             "tender-board is not next to the tender executable".into(),
         ),
     }
 
-    if failures > 0 {
-        bail!("doctor found {failures} issue(s)");
+    let ok = !checks.iter().any(|(level, ..)| *level == FAIL);
+    if a.flag("--json") {
+        let list: Vec<_> = checks
+            .iter()
+            .map(|(level, name, detail)| json!({"level": level, "name": name, "detail": detail}))
+            .collect();
+        say_json(&json!({"ok": ok, "checks": list}))?;
+    } else {
+        for (level, name, detail) in &checks {
+            say!("{level:<4} {name}: {detail}");
+        }
     }
-    Ok(0)
+    Ok(i32::from(!ok))
 }

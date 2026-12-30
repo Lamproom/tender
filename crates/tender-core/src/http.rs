@@ -110,6 +110,25 @@ pub fn scrub(key: &str, text: &str) -> String {
     }
 }
 
+fn check_loopback(var: &str, root: &str) -> Result<()> {
+    let port_ok = root
+        .strip_prefix("http://127.0.0.1:")
+        .is_some_and(|p| p.parse::<u16>().is_ok());
+    if !port_ok {
+        bail!("{var} must be http://127.0.0.1:<port>");
+    }
+    Ok(())
+}
+
+/// The test server `var` points a provider at, if it is set. Only loopback is accepted, so no
+/// environment can send a key anywhere else.
+pub fn test_root(var: &str) -> Result<Option<String>> {
+    match std::env::var(var) {
+        Ok(root) if !root.is_empty() => check_loopback(var, &root).map(|()| Some(root)),
+        _ => Ok(None),
+    }
+}
+
 fn host_of(url: &str) -> Option<&str> {
     let rest = url.strip_prefix("https://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -129,19 +148,14 @@ impl ApiClient {
         if key.is_empty() {
             bail!("NANO_BANANA_API_KEY is empty");
         }
-        match std::env::var("TENDER_API_ROOT") {
-            Ok(root) if !root.is_empty() => Self::loopback(&root, &key),
-            _ => Ok(Self::build(GOOGLE_ROOT, &key, true)),
+        match test_root("TENDER_API_ROOT")? {
+            Some(root) => Self::loopback(&root, &key),
+            None => Ok(Self::build(GOOGLE_ROOT, &key, true)),
         }
     }
 
     pub fn loopback(root: &str, key: &str) -> Result<Self> {
-        let port_ok = root
-            .strip_prefix("http://127.0.0.1:")
-            .is_some_and(|p| p.parse::<u16>().is_ok());
-        if !port_ok {
-            bail!("TENDER_API_ROOT must be http://127.0.0.1:<port>");
-        }
+        check_loopback("TENDER_API_ROOT", root)?;
         Ok(Self::build(root, key, false))
     }
 
@@ -371,11 +385,23 @@ impl ApiClient {
             reply.status,
             self.scrub(reply.body.trim())
         );
-        if reply.status == 429 {
+        if reply.status == 429 && !reply.is_depleted() {
             coded(Kind::RateLimited, msg)
         } else {
             anyhow!(msg)
         }
+    }
+}
+
+impl Reply {
+    /// The balance is gone: no amount of waiting helps. Google has sent this both as a 402 and
+    /// as a 429 whose message says the prepayment credits are depleted.
+    pub fn is_depleted(&self) -> bool {
+        if self.status == 402 {
+            return true;
+        }
+        let body = self.body.to_ascii_lowercase();
+        self.status == 429 && body.contains("prepay") && body.contains("deplete")
     }
 }
 

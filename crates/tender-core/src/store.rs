@@ -137,9 +137,25 @@ impl FileLock {
         Ok(Self(f))
     }
 
+    /// `try_exclusive` without opening the file for writing, so whoever watches its folder is not
+    /// woken by the look. A missing file is held by nobody.
+    pub fn probe(path: &Path) -> Result<Option<Self>> {
+        let f = match File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Self::try_exclusive(path);
+            }
+            Err(e) => return Err(e).with_context(|| format!("opening lock {}", path.display())),
+        };
+        Self::take(f, path)
+    }
+
     /// `None` when another process holds it.
     pub fn try_exclusive(path: &Path) -> Result<Option<Self>> {
-        let f = Self::open(path)?;
+        Self::take(Self::open(path)?, path)
+    }
+
+    fn take(f: File, path: &Path) -> Result<Option<Self>> {
         match f.try_lock() {
             Ok(()) => Ok(Some(Self(f))),
             Err(TryLockError::WouldBlock) => Ok(None),

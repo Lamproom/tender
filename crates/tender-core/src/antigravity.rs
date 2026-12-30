@@ -124,7 +124,8 @@ impl TranscriptScanner {
         self.last_full_sweep = None;
     }
 
-    /// Parent `.system_generated/logs` directories of the most recently modified cached transcripts.
+    /// Parent `.system_generated/logs` directories of the most recently modified cached
+    /// transcripts, sorted by path.
     pub fn active_log_dirs(&self, max: usize) -> Vec<PathBuf> {
         let mut items: Vec<(SystemTime, &Path)> = self
             .cache
@@ -132,11 +133,14 @@ impl TranscriptScanner {
             .map(|(p, c)| (c.stamp.mtime, p.as_path()))
             .collect();
         items.sort_unstable_by_key(|(mt, _)| std::cmp::Reverse(*mt));
-        items
+        let mut dirs: Vec<PathBuf> = items
             .into_iter()
             .filter_map(|(_, p)| p.parent().map(Path::to_path_buf))
             .take(max)
-            .collect()
+            .collect();
+        // Ordered by name, so two busy sessions trading places are still the same list.
+        dirs.sort_unstable();
+        dirs
     }
 
     fn refresh_transcript(&mut self, path: &Path, stamp: FileStamp) {

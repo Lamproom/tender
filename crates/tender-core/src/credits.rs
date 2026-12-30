@@ -98,6 +98,9 @@ impl CreditsState {
     pub fn update<R>(path: &Path, change: impl FnOnce(&mut Self) -> R) -> Result<(Self, R)> {
         let _lock = FileLock::exclusive(&path.with_extension("lock"))?;
         let mut state = Self::load(path)?;
+        for svc in state.services.values_mut() {
+            collapse_flat(&mut svc.readings);
+        }
         let out = change(&mut state);
         let raw = serde_json::to_string_pretty(&state)?;
         write_atomic(path, format!("{raw}\n").as_bytes())?;
@@ -105,14 +108,20 @@ impl CreditsState {
     }
 
     /// Add a reading. Returns the refill it shows, if the credits came back since the last one.
-    pub fn record(&mut self, key: &str, reading: Reading) -> Option<Refill> {
+    /// `allowance` is the configured monthly credits, for a service that reports no limit.
+    pub fn record(
+        &mut self,
+        key: &str,
+        reading: Reading,
+        allowance: Option<u64>,
+    ) -> Option<Refill> {
         let svc = self.services.entry(key.to_string()).or_default();
         let refill = svc
             .readings
             .iter()
             .rev()
             .find(|p| p.at <= reading.at)
-            .filter(|p| refilled_between(p, &reading))
+            .filter(|p| refilled_between(p, &reading, allowance))
             .map(|p| Refill {
                 after: p.at,
                 seen: reading.at,
@@ -151,8 +160,25 @@ fn same_reading_values(a: &Reading, b: &Reading) -> bool {
         && a.plan == b.plan
 }
 
-fn refilled_between(p: &Reading, r: &Reading) -> bool {
-    let limit = r.limit.or(p.limit).unwrap_or(0);
+/// Drop the middle of every run of equal readings, which `record` no longer writes.
+fn collapse_flat(readings: &mut Vec<Reading>) {
+    let mut kept: Vec<Reading> = Vec::with_capacity(readings.len());
+    for r in readings.drain(..) {
+        if let [.., a, b] = kept.as_mut_slice()
+            && same_reading_values(a, &r)
+            && same_reading_values(b, &r)
+        {
+            b.at = r.at;
+        } else {
+            kept.push(r);
+        }
+    }
+    *readings = kept;
+}
+
+fn refilled_between(p: &Reading, r: &Reading, allowance: Option<u64>) -> bool {
+    // A few credits refunded for a failed task are not the month's refill.
+    let limit = r.limit.or(p.limit).or(allowance).unwrap_or(0);
     let rose = r.left > p.left && r.left - p.left >= (limit / 50).max(1);
     let dl_rose = matches!((p.dl_left, r.dl_left), (Some(a), Some(b)) if b > a);
     let moved =
@@ -586,7 +612,13 @@ pub fn view(
                     Some(r) if r.at < s.prev => reset_passed = true,
                     Some(r)
                         if r.at > s.prev + Duration::hours(1)
-                            && svc.readings.iter().any(|x| x.at < s.prev) =>
+                            && svc
+                                .readings
+                                .iter()
+                                .rev()
+                                .find(|x| x.at < s.prev)
+                                // A balance already full had nothing to come back.
+                                .is_some_and(|x| limit.is_none_or(|l| x.left < l)) =>
                     {
                         overdue_since = Some(s.prev);
                     }
@@ -813,6 +845,8 @@ fn get_json(url: &str, header: (&str, &str)) -> Result<serde_json::Value> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .https_only(true)
         .http_status_as_error(false)
+        // ureq keeps custom headers such as `xi-api-key` when a redirect changes host.
+        .max_redirects(0)
         .timeout_global(Some(std::time::Duration::from_secs(20)))
         .build()
         .into();
@@ -876,17 +910,26 @@ pub fn parse_meshy(v: &serde_json::Value, now: DateTime<Utc>) -> Result<Reading>
 pub fn read_live(reader: &str, now: DateTime<Utc>) -> Result<Reading> {
     let env = key_env(reader).with_context(|| format!("`{reader}` has no API reader"))?;
     let key = std::env::var(env).with_context(|| format!("{env} is not in the environment"))?;
+    let root = |var: &str, live: &str| {
+        crate::http::test_root(var).map(|r| r.unwrap_or_else(|| live.to_string()))
+    };
     match reader {
         "elevenlabs" => parse_elevenlabs(
             &get_json(
-                "https://api.elevenlabs.io/v1/user/subscription",
+                &format!(
+                    "{}/v1/user/subscription",
+                    root("TENDER_ELEVENLABS_ROOT", "https://api.elevenlabs.io")?
+                ),
                 ("xi-api-key", &key),
             )?,
             now,
         ),
         "meshy" => parse_meshy(
             &get_json(
-                "https://api.meshy.ai/openapi/v1/balance",
+                &format!(
+                    "{}/openapi/v1/balance",
+                    root("TENDER_MESHY_ROOT", "https://api.meshy.ai")?
+                ),
                 ("Authorization", &format!("Bearer {key}")),
             )?,
             now,
@@ -929,7 +972,7 @@ mod tests {
     fn state(rs: Vec<Reading>) -> ServiceState {
         let mut s = CreditsState::default();
         for r in rs {
-            s.record("meshy", r);
+            s.record("meshy", r, None);
         }
         s.services.remove("meshy").unwrap()
     }
@@ -953,15 +996,15 @@ mod tests {
     fn a_rising_balance_is_a_refill_and_spending_is_not() {
         let mut s = CreditsState::default();
         assert!(
-            s.record("m", reading("2026-12-01T00:00:00Z", 500))
+            s.record("m", reading("2026-12-01T00:00:00Z", 500), None)
                 .is_none()
         );
         assert!(
-            s.record("m", reading("2026-12-02T00:00:00Z", 480))
+            s.record("m", reading("2026-12-02T00:00:00Z", 480), None)
                 .is_none()
         );
         let f = s
-            .record("m", reading("2026-12-11T09:00:00Z", 3000))
+            .record("m", reading("2026-12-11T09:00:00Z", 3000), None)
             .unwrap();
         assert_eq!(f.after, t("2026-12-02T00:00:00Z"));
         assert_eq!(s.services["m"].refills.len(), 1);
@@ -1150,10 +1193,10 @@ mod tests {
         suno.name = Some("Suno".into());
         cfg.credits.insert("suno".into(), suno);
         let mut st = CreditsState::default();
-        st.record("meshy", reading("2026-12-07T10:00:00Z", 27));
+        st.record("meshy", reading("2026-12-07T10:00:00Z", 27), None);
         let mut s = reading("2026-12-07T10:00:00Z", 9040);
         s.dl_left = Some(0);
-        st.record("suno", s);
+        st.record("suno", s, None);
         let now = t("2026-12-07T12:00:00Z");
         let vs = views(&cfg, &st, &[], now);
         let o = outages(&vs, &cfg, now);
@@ -1229,19 +1272,59 @@ mod tests {
             next_reset: Some(t("2027-01-13T00:00:00Z")),
             plan: plan.map(str::to_string),
         };
-        s.record("suno", mk("2026-12-20T00:00:00Z", 9000, Some("premier")));
-        s.record("suno", mk("2026-12-20T00:15:00Z", 9000, Some("premier")));
-        s.record("suno", mk("2026-12-20T00:30:00Z", 9000, Some("premier")));
-        s.record("suno", mk("2026-12-21T00:00:00Z", 9000, Some("premier")));
+        s.record(
+            "suno",
+            mk("2026-12-20T00:00:00Z", 9000, Some("premier")),
+            None,
+        );
+        s.record(
+            "suno",
+            mk("2026-12-20T00:15:00Z", 9000, Some("premier")),
+            None,
+        );
+        s.record(
+            "suno",
+            mk("2026-12-20T00:30:00Z", 9000, Some("premier")),
+            None,
+        );
+        s.record(
+            "suno",
+            mk("2026-12-21T00:00:00Z", 9000, Some("premier")),
+            None,
+        );
         let rs = &s.services["suno"].readings;
         assert_eq!(rs.len(), 2);
         assert_eq!(rs[0].at, t("2026-12-20T00:00:00Z"));
         assert_eq!(rs[1].at, t("2026-12-21T00:00:00Z"));
 
         // Any changed value starts a new segment instead of collapsing.
-        s.record("suno", mk("2026-12-21T01:00:00Z", 9000, Some("pro")));
+        s.record("suno", mk("2026-12-21T01:00:00Z", 9000, Some("pro")), None);
         assert_eq!(s.services["suno"].readings.len(), 3);
-        s.record("suno", mk("2026-12-21T02:00:00Z", 8900, Some("pro")));
+        s.record("suno", mk("2026-12-21T02:00:00Z", 8900, Some("pro")), None);
         assert_eq!(s.services["suno"].readings.len(), 4);
+    }
+
+    #[test]
+    fn a_small_refund_is_not_a_refill() {
+        let mut s = CreditsState::default();
+        s.record("meshy", reading("2026-12-08T00:00:00Z", 20), Some(3000));
+        let refund = s.record("meshy", reading("2026-12-08T01:00:00Z", 25), Some(3000));
+        assert!(refund.is_none());
+        let refill = s.record("meshy", reading("2026-12-12T01:00:00Z", 3000), Some(3000));
+        assert!(refill.is_some());
+    }
+
+    #[test]
+    fn an_unused_full_balance_is_not_an_overdue_refill() {
+        let now = t("2026-12-20T00:00:00Z");
+        let overdue = |left: u64| {
+            let svc = state(vec![
+                reading("2026-12-10T00:00:00Z", left),
+                reading("2026-12-19T00:00:00Z", left),
+            ]);
+            view("meshy", &utc_cfg(Some(12), "00:00"), Some(&svc), &[], now).overdue_since
+        };
+        assert!(overdue(3000).is_none());
+        assert!(overdue(40).is_some());
     }
 }

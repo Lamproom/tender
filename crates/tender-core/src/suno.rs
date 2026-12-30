@@ -61,21 +61,13 @@ pub struct Endpoints {
 
 impl Endpoints {
     pub fn from_env() -> Result<Self> {
-        match std::env::var("TENDER_SUNO_ROOT") {
-            Ok(root) if !root.is_empty() => {
-                let port_ok = root
-                    .strip_prefix("http://127.0.0.1:")
-                    .is_some_and(|p| p.parse::<u16>().is_ok());
-                if !port_ok {
-                    bail!("TENDER_SUNO_ROOT must be http://127.0.0.1:<port>");
-                }
-                Ok(Self {
-                    api: root.clone(),
-                    auth: format!("{root}/oauth"),
-                    https_only: false,
-                })
-            }
-            _ => Ok(Self {
+        match crate::http::test_root("TENDER_SUNO_ROOT")? {
+            Some(root) => Ok(Self {
+                auth: format!("{root}/oauth"),
+                api: root,
+                https_only: false,
+            }),
+            None => Ok(Self {
                 api: API_ROOT.into(),
                 auth: AUTH_ROOT.into(),
                 https_only: true,

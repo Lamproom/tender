@@ -1,20 +1,21 @@
 //! Submitting, polling, cancelling and recovering batches on the Gemini Batch API.
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use std::time::Duration;
 
+use super::collect::{log_lost_items, output_node};
 use super::job::{
-    BatchJobItem, BatchJobRecord, BatchStats, DISCARDED, INTENT_PREFIX, SUBMITTING, archive_job,
-    is_failed_like_state, is_locked, is_terminal_state, load_all_jobs, load_job, lock_job,
-    normalize_batch_name, remove_job, save_job_atomic, short_batch_id, validate_short_id,
+    BatchJobItem, BatchJobRecord, BatchStats, DISCARDED, INTENT_PREFIX, LIFETIME_HOURS, SUBMITTING,
+    archive_job, is_failed_like_state, is_locked, is_terminal_state, load_all_jobs, load_job,
+    lock_job, normalize_batch_name, remove_job, save_job_atomic, short_batch_id, validate_short_id,
 };
 use super::manifest::{BatchItemSpec, build_request, fingerprint, response_bytes, validate};
 use crate::Ctx;
 use crate::api::notify_board_refresh;
 use crate::error::{Kind, coded};
-use crate::guard::reserve;
+use crate::guard::{recheck_then, reserve};
 use crate::http::{ApiClient, MAX_BATCH_RESPONSE_BYTES, MAX_CONTROL_RESPONSE_BYTES, SendError};
 use crate::ledger::{LedgerEntry, State, append_ledger_entry};
 use crate::store::unique_suffix;
@@ -85,6 +86,18 @@ fn parse_state(root: &Value) -> String {
         (false, _) => "BATCH_STATE_PENDING",
     }
     .to_string()
+}
+
+/// Whether a stopped batch still has results of requests that finished first.
+fn has_output(root: &Value) -> bool {
+    let out = output_node(root);
+    out.pointer("/inlinedResponses/inlinedResponses")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty())
+        || out
+            .get("responsesFile")
+            .and_then(|v| v.as_str())
+            .is_some_and(|f| !f.is_empty())
 }
 
 fn parse_name(root: &Value) -> Option<String> {
@@ -179,7 +192,7 @@ pub fn submit_batch(
         }
     }))?;
 
-    let guard = reserve(ctx, &buy)?;
+    let guard = reserve(ctx, &buy, None)?;
     notify_board_refresh(&ctx.paths);
     let inline = !opts.force_file_mode && use_inline(items, inline_json.len());
     let body = if inline {
@@ -213,13 +226,15 @@ pub fn submit_batch(
         overwrite: opts.overwrite,
         fingerprint: Some(print),
         collected_at: None,
+        holds_images: false,
         last_error: None,
         stats: None,
         items: items.iter().map(|i| BatchJobItem::new(spec, i)).collect(),
     };
     // Held until the answer is in, so nobody mistakes a submit in progress for a lost one.
     let _submitting = lock_job(&dir, &intent_id)?;
-    save_job_atomic(&dir, &intent)?;
+    // An upload can take minutes, so the owner may have locked the API since the reservation.
+    recheck_then(ctx, || save_job_atomic(&dir, &intent))?;
     // Both counting for a moment is harmless, so a failure here is too.
     let _ = guard.release_estimate();
 
@@ -260,7 +275,7 @@ pub fn submit_batch(
         remove_job(&dir, &intent_id)?;
         let detail = client.scrub(reply.body.trim());
         let _ = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
-            if reply.status == 402 {
+            if reply.is_depleted() {
                 s.exhausted_402_at = Some(now);
             }
             s.last_error = Some(format!("HTTP {}: {detail}", reply.status));
@@ -314,15 +329,10 @@ pub(super) fn poll_locked(
     let now = Utc::now();
 
     if reply.status == 404
-        && let Some(mut job) = local.clone()
-        && now - job.created_at > chrono::Duration::hours(1)
+        && let Some(job) = local.clone()
+        && now - job.created_at > chrono::Duration::hours(LIFETIME_HOURS)
     {
-        job.state = "BATCH_STATE_EXPIRED".to_string();
-        job.updated_at = now;
-        job.last_error = Some("the API no longer knows this batch (HTTP 404)".to_string());
-        save_job_atomic(&dir, &job)?;
-        notify_board_refresh(&ctx.paths);
-        return Ok((job, Value::Null));
+        return forget_locked(ctx, job, now).map(|job| (job, Value::Null));
     }
     if !reply.is_ok() {
         return Err(client.status_error(&format!("checking {batch_name}"), &reply));
@@ -332,9 +342,11 @@ pub(super) fn poll_locked(
     let state = parse_state(&parsed);
     let last_error = scrubbed_error(client, &parsed);
     let stats = parse_stats(&parsed);
+    let holds_images = is_failed_like_state(&state) && has_output(&parsed);
     let record = match local {
         Some(mut job) => {
             job.state = state;
+            job.holds_images = holds_images && job.collected_at.is_none();
             job.updated_at = now;
             job.last_error = last_error;
             job.stats = stats.or(job.stats);
@@ -361,12 +373,45 @@ pub(super) fn poll_locked(
             overwrite: false,
             fingerprint: None,
             collected_at: None,
+            holds_images,
             last_error,
             stats,
             items: Vec::new(),
         },
     };
     Ok((record, parsed))
+}
+
+/// The API no longer knows a batch past its lifetime. One that was seen to finish with images was
+/// billed, so its open items are logged at their estimates; any other simply expired.
+fn forget_locked(ctx: &Ctx, mut job: BatchJobRecord, now: DateTime<Utc>) -> Result<BatchJobRecord> {
+    let dir = ctx.paths.batches_dir();
+    let gone = "the API no longer knows this batch (HTTP 404)";
+    let owed = job.reserved_usd();
+    let billed = job.may_hold_images() && job.collected_at.is_none() && owed > 0.0;
+    if billed {
+        log_lost_items(&mut job, &ctx.paths.ledger_file(), gone, now)?;
+        job.collected_at = Some(now);
+    } else {
+        job.state = "BATCH_STATE_EXPIRED".to_string();
+        job.holds_images = false;
+    }
+    job.updated_at = now;
+    job.last_error = Some(gone.to_string());
+    save_job_atomic(&dir, &job)?;
+    if job.items.iter().all(|i| i.status != "unsaved") {
+        let _ = archive_job(&dir, &job);
+    }
+    notify_board_refresh(&ctx.paths);
+    if billed {
+        return Err(coded(
+            Kind::Partial,
+            format!(
+                "{gone}, but it had finished, so ~${owed:.2} was logged for images that are lost"
+            ),
+        ));
+    }
+    Ok(job)
 }
 
 pub fn poll_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<BatchJobRecord> {
@@ -494,8 +539,7 @@ pub fn discard(ctx: &Ctx, id: &str, force: bool) -> Result<BatchJobRecord> {
     if job.collected_at.is_some() {
         bail!("batch {} is already collected", job.short_id);
     }
-    let may_hold_images = !is_failed_like_state(&job.state);
-    if may_hold_images && !force {
+    if job.is_outstanding() && !force {
         bail!(
             "batch {} ({}) may hold paid images; pass --force to give them up",
             job.short_id,
@@ -503,6 +547,7 @@ pub fn discard(ctx: &Ctx, id: &str, force: bool) -> Result<BatchJobRecord> {
         );
     }
     job.state = DISCARDED.to_string();
+    job.holds_images = false;
     job.updated_at = Utc::now();
     save_job_atomic(&dir, &job)?;
     let _ = archive_job(&dir, &job);

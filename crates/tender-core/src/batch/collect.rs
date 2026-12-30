@@ -122,7 +122,7 @@ fn extract_image(resp: &Value) -> Result<Vec<u8>> {
     bail!("the model returned no image: {}", why.join("; "))
 }
 
-fn output_node(root: &Value) -> &Value {
+pub(super) fn output_node(root: &Value) -> &Value {
     root.pointer("/metadata/output")
         .or_else(|| root.get("response"))
         .or_else(|| root.get("output"))
@@ -294,6 +294,44 @@ fn apply_entry(
     save_job_atomic(sink.batches, job)
 }
 
+/// Log every item not yet accounted for at its estimate: it was billed, and its image is gone.
+pub(super) fn log_lost_items(
+    job: &mut BatchJobRecord,
+    ledger: &Path,
+    why: &str,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    let spec = resolve_model(&job.model)?;
+    let logged = load_logged_keys(ledger, &job.short_id)?;
+    for item in job.items.iter_mut().filter(|i| i.status == "pending") {
+        if item.est_cost_usd <= 0.0 {
+            item.est_cost_usd = estimate_cost_usd(spec, "batch", &item.image_size, 0);
+        }
+        if !logged.contains(&item.key) {
+            append_ledger_entry(
+                ledger,
+                &LedgerEntry {
+                    aspect_ratio: item.aspect_ratio.clone(),
+                    image_size: item.image_size.clone(),
+                    tag: item.tag.clone().or_else(|| job.tag.clone()),
+                    out_path: Some(item.out_path.display().to_string()),
+                    batch: Some(job.short_id.clone()),
+                    item: Some(item.key.clone()),
+                    cost_usd: item.est_cost_usd,
+                    estimated: true,
+                    http_status: 0,
+                    error: Some(why.to_string()),
+                    ..LedgerEntry::new(now, spec.id, "batch")
+                },
+            )?;
+        }
+        item.cost_usd = item.est_cost_usd;
+        item.status = "error".to_string();
+        item.error = Some(why.to_string());
+    }
+    Ok(())
+}
+
 fn finalize_job(
     job: &mut BatchJobRecord,
     handled: &[bool],
@@ -308,6 +346,7 @@ fn finalize_job(
     }
     if job.items.iter().all(|i| i.status != "unsaved") {
         job.collected_at = Some(now);
+        job.holds_images = false;
     }
     job.updated_at = now;
     save_job_atomic(batches, job)?;
@@ -423,7 +462,10 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
         scrub: &scrub,
     };
 
-    let finish_failed = |job: BatchJobRecord| -> Collected {
+    let finish_failed = |mut job: BatchJobRecord| -> Collected {
+        if std::mem::take(&mut job.holds_images) {
+            let _ = save_job_atomic(&dir, &job);
+        }
         if job.items.iter().all(|i| i.status != "unsaved") {
             let _ = archive_job(&dir, &job);
         }
@@ -447,11 +489,7 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
             now,
         )?;
     } else if let Some(file_name) = out.get("responsesFile").and_then(|v| v.as_str()) {
-        let id = match validate_responses_file_id(file_name) {
-            Ok(id) => id,
-            Err(_) if failed => return Ok(finish_failed(job)),
-            Err(e) => return Err(e),
-        };
+        let id = validate_responses_file_id(file_name)?;
         let mut logged = load_logged_keys(sink.ledger, &job.short_id)?;
         let mut handled = vec![false; job.items.len()];
         let mut pos = 0usize;
@@ -476,12 +514,9 @@ pub fn collect_batch(ctx: &Ctx, client: &ApiClient, id: &str) -> Result<Collecte
                 Ok(())
             },
         );
-        if let Err(e) = stream_res {
-            if failed && pos == 0 {
-                return Ok(finish_failed(job));
-            }
-            return Err(e);
-        }
+        // Even for a stopped batch: images that finished first are paid for, so it stays
+        // outstanding until they are fetched or the owner discards it.
+        stream_res?;
         if failed && pos == 0 {
             return Ok(finish_failed(job));
         }

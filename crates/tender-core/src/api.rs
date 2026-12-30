@@ -154,7 +154,14 @@ pub fn generate(ctx: &Ctx, client: &ApiClient, req: &GenRequest) -> Result<GenRe
     }
 
     let started = Utc::now();
-    let guard = reserve(ctx, &purchase(req, est))?;
+    let row = LedgerEntry {
+        aspect_ratio: req.aspect_ratio.clone(),
+        image_size: req.image_size.clone(),
+        tag: req.tag.clone(),
+        out_path: Some(req.out_path.display().to_string()),
+        ..LedgerEntry::new(started, spec.id, "standard")
+    };
+    let guard = reserve(ctx, &purchase(req, est), Some(row.clone()))?;
     notify_board_refresh(&ctx.paths);
     let sent = client.post_json(
         INTERACTIONS_PATH,
@@ -163,23 +170,22 @@ pub fn generate(ctx: &Ctx, client: &ApiClient, req: &GenRequest) -> Result<GenRe
         MAX_IMAGE_RESPONSE_BYTES,
     );
     let now = Utc::now();
-    let row = LedgerEntry {
-        aspect_ratio: req.aspect_ratio.clone(),
-        image_size: req.image_size.clone(),
-        tag: req.tag.clone(),
-        out_path: Some(req.out_path.display().to_string()),
-        ..LedgerEntry::new(now, spec.id, "standard")
-    };
+    let row = LedgerEntry { ts: now, ..row };
+    let depleted = matches!(&sent, Ok(r) if r.is_depleted());
     let finish = |row: &LedgerEntry, last_error: Option<String>| -> Vec<String> {
         let mut warnings = Vec::new();
-        if let Err(e) = append_ledger_entry(&ctx.paths.ledger_file(), row) {
-            warnings.push(format!(
+        match append_ledger_entry(&ctx.paths.ledger_file(), row) {
+            // Logged: being killed from here on must not log the estimate as well.
+            Ok(()) => {
+                let _ = guard.release_estimate();
+            }
+            Err(e) => warnings.push(format!(
                 "${:.4} was spent but could not be logged: {e:#}",
                 row.cost_usd
-            ));
+            )),
         }
         let saved = State::update(&ctx.paths.state_file(), &ctx.cfg, |s| {
-            if row.http_status == 402 {
+            if depleted {
                 s.exhausted_402_at = Some(now);
             } else if row.http_status == 200 {
                 s.last_api_call_at = Some(now);

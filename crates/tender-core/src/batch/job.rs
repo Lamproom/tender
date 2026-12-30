@@ -21,7 +21,7 @@ pub const INTENT_PREFIX: &str = "submit-";
 /// A submit answers well within this.
 const SUBMIT_MINUTES: i64 = 15;
 /// Google expires batches after 48 hours.
-const LIFETIME_HOURS: i64 = 50;
+pub(super) const LIFETIME_HOURS: i64 = 50;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct BatchStats {
@@ -76,6 +76,9 @@ pub struct BatchJobRecord {
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collected_at: Option<DateTime<Utc>>,
+    /// It was cancelled, failed or expired, but the API still has images that finished first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub holds_images: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -118,7 +121,12 @@ impl BatchJobItem {
 impl BatchJobRecord {
     /// Still has (or may have) images to fetch.
     pub fn is_outstanding(&self) -> bool {
-        self.collected_at.is_none() && !is_failed_like_state(&self.state)
+        self.collected_at.is_none() && (!is_failed_like_state(&self.state) || self.holds_images)
+    }
+
+    /// Known to have finished images, so at least part of it was billed.
+    pub fn may_hold_images(&self) -> bool {
+        self.holds_images || is_succeeded_state(&self.state)
     }
 
     /// Estimated cost that is not in the ledger yet.
@@ -162,6 +170,7 @@ impl BatchJobRecord {
             overwrite: false,
             fingerprint: None,
             collected_at: None,
+            holds_images: false,
             last_error: None,
             stats: None,
             items: Vec::new(),
@@ -272,6 +281,27 @@ pub fn archive_job(dir: &Path, job: &BatchJobRecord) -> Result<()> {
     Ok(())
 }
 
+/// Archive records that finished before tender archived them itself. Returns how many moved.
+pub fn archive_finished(dir: &Path) -> usize {
+    let done =
+        |j: &BatchJobRecord| !j.is_outstanding() && j.items.iter().all(|i| i.status != "unsaved");
+    let mut moved = 0;
+    for job in load_all_jobs(dir).0.iter().filter(|j| done(j)) {
+        let lock = dir.join(format!("{}.lock", job.short_id));
+        let Ok(Some(_held)) = FileLock::try_exclusive(&lock) else {
+            continue;
+        };
+        // Again now that nobody else can be changing it.
+        if let Ok(Some(job)) = load_job(dir, &job.short_id)
+            && done(&job)
+            && archive_job(dir, &job).is_ok()
+        {
+            moved += 1;
+        }
+    }
+    moved
+}
+
 /// `None` when there is no record. Checks `dir/<id>.json`, then `dir/archive/<id>.json`.
 /// An unreadable record is an error, not a missing one.
 pub fn load_job(dir: &Path, id: &str) -> Result<Option<BatchJobRecord>> {
@@ -305,8 +335,11 @@ pub fn remove_job(dir: &Path, id: &str) -> Result<()> {
 pub fn load_all_jobs(dir: &Path) -> (Vec<BatchJobRecord>, Vec<PathBuf>) {
     let mut jobs = Vec::new();
     let mut bad = Vec::new();
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return (jobs, bad);
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (jobs, bad),
+        // Not an empty folder: what it reserves is unknown.
+        Err(_) => return (jobs, vec![dir.to_path_buf()]),
     };
     for entry in entries.flatten() {
         let p = entry.path();
@@ -342,7 +375,7 @@ fn tally_job(act: &mut Activity, job: &BatchJobRecord, now: DateTime<Utc>) {
     }
     act.reserved_usd += job.reserved_usd();
     let age = now - job.created_at;
-    if is_succeeded_state(&job.state) {
+    if job.may_hold_images() {
         act.batches_ready += 1;
     } else if job.state == SUBMITTING {
         if age < Duration::minutes(SUBMIT_MINUTES) {
@@ -384,9 +417,15 @@ pub struct BatchCache {
 
 impl BatchCache {
     pub fn count(&mut self, dir: &Path, now: DateTime<Utc>) -> Activity {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            self.entries.clear();
-            return Activity::default();
+        let entries = match std::fs::read_dir(dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                self.entries.clear();
+                return Activity {
+                    batches_unreadable: usize::from(e.kind() != std::io::ErrorKind::NotFound),
+                    ..Activity::default()
+                };
+            }
         };
         let mut seen = HashSet::new();
         let mut act = Activity::default();

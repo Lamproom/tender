@@ -203,6 +203,8 @@ fn read(rest: &[String]) -> Result<i32> {
         keys.sort_unstable();
         keys.dedup();
         let mut chosen: Vec<String> = keyed.iter().map(|(k, _)| k.clone()).collect();
+        // Broker may be missing or down; what was already read must not go with it.
+        record_batch(&ctx, std::mem::take(&mut pending), quiet)?;
         if if_granted {
             // Never ask: read only what a grant that is already live allows.
             let live: Vec<String> = broker::secrets()?
@@ -219,11 +221,9 @@ fn read(rest: &[String]) -> Result<i32> {
             keys.retain(|e| live.iter().any(|n| n == e));
         }
         if chosen.is_empty() {
-            record_batch(&ctx, pending, quiet)?;
             return Ok(i32::from(failed > 0));
         }
         if !keys.is_empty() {
-            record_batch(&ctx, std::mem::take(&mut pending), quiet)?;
             let mut args = vec!["credits".to_string(), "read".to_string()];
             args.extend(chosen);
             if quiet {
@@ -274,7 +274,8 @@ fn record_batch(
         batch
             .into_iter()
             .map(|(key, reading, now)| {
-                let refilled = s.record(&key, reading).is_some();
+                let allowance = ctx.cfg.credits.get(&key).and_then(|c| c.allowance);
+                let refilled = s.record(&key, reading, allowance).is_some();
                 (key, refilled, now)
             })
             .collect::<Vec<_>>()
@@ -398,7 +399,7 @@ fn set(rest: &[String]) -> Result<i32> {
         .positional
         .first()
         .ok_or_else(|| usage("usage: tender credits set <service> --left N [--limit N] [--dl-left N] [--dl-limit N] [--next-reset <RFC 3339>] [--plan <name>]"))?;
-    service(&ctx, key)?;
+    let allowance = service(&ctx, key)?.allowance;
     let left: u64 = a
         .number("--left")?
         .ok_or_else(|| usage("`tender credits set` needs --left"))?;
@@ -421,7 +422,9 @@ fn set(rest: &[String]) -> Result<i32> {
         next_reset,
         plan: a.value("--plan").map(str::to_string),
     };
-    let (_, refill) = CreditsState::update(&ctx.paths.credits_file(), |s| s.record(key, reading))?;
+    let (_, refill) = CreditsState::update(&ctx.paths.credits_file(), |s| {
+        s.record(key, reading, allowance)
+    })?;
     print_reading(&ctx, key, refill.is_some(), now);
     Ok(0)
 }

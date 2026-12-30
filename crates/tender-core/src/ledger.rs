@@ -1,7 +1,7 @@
 //! Persistent Prepay wallet state, append-only API spend ledger, and active call guards.
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Datelike, Local, Utc};
+use chrono::{DateTime, Datelike, Local, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -23,6 +23,10 @@ pub struct CreditGrant {
     /// `"monthly"` for scheduled `[cloud_credit]` grants, `"manual"` for `tender cloud-credit`.
     #[serde(default)]
     pub source: String,
+    /// `YYYY-MM` a monthly grant is for. One month is granted once, whatever happens to the
+    /// clock, the timezone or `reset_time` afterwards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub month: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
 }
@@ -297,7 +301,11 @@ pub struct LedgerCache {
     committed_bad: usize,
     head: Vec<u8>,
     ledger: Ledger,
+    totals: Option<(TotalsKey, WalletTotals)>,
 }
+
+/// Everything besides the ledger that `wallet_totals` depends on.
+type TotalsKey = (Vec<CreditGrant>, Option<DateTime<Utc>>, NaiveDate);
 
 impl LedgerCache {
     fn reset(&mut self) {
@@ -309,6 +317,33 @@ impl LedgerCache {
         self.head.clear();
         self.ledger.entries.clear();
         self.ledger.bad_lines.clear();
+        self.totals = None;
+    }
+
+    /// `summarize_wallet` over the ledger last loaded, replaying it only when something it
+    /// depends on has changed.
+    pub fn summarize(
+        &mut self,
+        state: &State,
+        cfg: &Config,
+        now: DateTime<Utc>,
+        activity: Activity,
+    ) -> WalletSummary {
+        let today = local_day(now);
+        let hit = self
+            .totals
+            .as_ref()
+            .is_some_and(|((grants, since, day), _)| {
+                *grants == state.cloud_credits && *since == state.cycle_since && *day == today
+            });
+        if !hit {
+            self.totals = Some((
+                (state.cloud_credits.clone(), state.cycle_since, today),
+                wallet_totals(state, &self.ledger.entries, today),
+            ));
+        }
+        let (_, totals) = self.totals.as_ref().expect("just filled");
+        summarize_totals(state, totals, cfg, now, activity)
     }
 
     pub fn load(&mut self, path: &Path) -> Result<&Ledger> {
@@ -325,6 +360,7 @@ impl LedgerCache {
         {
             return Ok(&self.ledger);
         }
+        self.totals = None;
 
         let mut f = match std::fs::File::open(path) {
             Ok(f) => f,
@@ -435,6 +471,7 @@ impl Activity {
 pub struct WalletSummary {
     pub deposit_usd: f64,
     pub spent_usd: f64,
+    /// Left to spend: what calls and batches in progress have reserved is already taken off.
     pub remaining_usd: f64,
     pub saturation_pct: f64,
     pub prepay_spent_usd: f64,
@@ -486,17 +523,25 @@ pub fn sync_cloud_credits_in_state(
     let hm = cfg.reset_hm();
     let utc = cfg.is_utc();
 
+    let month_of = |at: DateTime<Utc>| date_in(at, utc).format("%Y-%m").to_string();
     let push_monthly = |state: &mut State, occ: DateTime<Utc>| {
+        let month = month_of(occ);
+        // Grants from before 0.7 carry no month: read it off their time.
+        let granted = |g: &CreditGrant| match &g.month {
+            Some(m) => *m == month,
+            None => month_of(g.granted_at) == month,
+        };
         if !state
             .cloud_credits
             .iter()
-            .any(|g| g.source == "monthly" && g.granted_at == occ)
+            .any(|g| g.source == "monthly" && granted(g))
         {
             state.cloud_credits.push(CreditGrant {
                 amount_usd: cfg.monthly_usd,
                 granted_at: occ,
                 expires_at: credit_expiry(occ, cfg.valid_months),
                 source: "monthly".to_string(),
+                month: Some(month),
                 note: None,
             });
         }
@@ -702,6 +747,7 @@ pub fn add_manual_cloud_credit(
         granted_at: now,
         expires_at: credit_expiry(now, valid_months),
         source: "manual".to_string(),
+        month: None,
         note,
     });
     if state.cloud_credit_synced_through.is_none()
@@ -731,7 +777,8 @@ pub fn settle_cloud_credits_to(
         let active = g.granted_at <= now && g.expires_at.is_none_or(|x| now < x);
         if active {
             let used = (g.amount_usd - r).max(0.0);
-            if used > 1e-9 {
+            // An unused monthly grant stays, at $0, as the record that its month was granted.
+            if used > 1e-9 || g.source == "monthly" {
                 g.amount_usd = used;
                 g.expires_at = Some(now);
                 kept.push(g);
@@ -746,6 +793,7 @@ pub fn settle_cloud_credits_to(
             granted_at: now,
             expires_at,
             source: "manual".to_string(),
+            month: None,
             note,
         });
     }
@@ -755,14 +803,19 @@ pub fn settle_cloud_credits_to(
     }
 }
 
-pub fn summarize_wallet(
-    state: &State,
-    entries: &[LedgerEntry],
-    cfg: &Config,
-    now: DateTime<Utc>,
-    activity: Activity,
-) -> WalletSummary {
-    let today_local = now.with_timezone(&Local).date_naive();
+/// What replaying the whole ledger gives. It changes only with its key, never with the clock.
+#[derive(Debug, Clone, PartialEq)]
+struct WalletTotals {
+    cloud_credit_spent_usd: f64,
+    prepay_spent_usd: f64,
+    rem_per_grant: Vec<f64>,
+    calls_in_cycle: u32,
+    today_spent_usd: f64,
+    today_calls: u32,
+    recent: Vec<LedgerEntry>,
+}
+
+fn wallet_totals(state: &State, entries: &[LedgerEntry], today_local: NaiveDate) -> WalletTotals {
     let (split, rem_per_grant) = replay_cloud_credits(&state.cloud_credits, entries);
     let mut cloud_credit_spent_usd = 0.0f64;
     let mut prepay_spent_usd = 0.0f64;
@@ -787,8 +840,49 @@ pub fn summarize_wallet(
         cycle_entries.push(e);
     }
 
+    WalletTotals {
+        cloud_credit_spent_usd,
+        prepay_spent_usd,
+        rem_per_grant,
+        calls_in_cycle,
+        today_spent_usd,
+        today_calls,
+        recent: cycle_entries.into_iter().rev().take(30).cloned().collect(),
+    }
+}
+
+fn local_day(now: DateTime<Utc>) -> NaiveDate {
+    now.with_timezone(&Local).date_naive()
+}
+
+pub fn summarize_wallet(
+    state: &State,
+    entries: &[LedgerEntry],
+    cfg: &Config,
+    now: DateTime<Utc>,
+    activity: Activity,
+) -> WalletSummary {
+    let totals = wallet_totals(state, entries, local_day(now));
+    summarize_totals(state, &totals, cfg, now, activity)
+}
+
+fn summarize_totals(
+    state: &State,
+    totals: &WalletTotals,
+    cfg: &Config,
+    now: DateTime<Utc>,
+    activity: Activity,
+) -> WalletSummary {
+    let WalletTotals {
+        cloud_credit_spent_usd,
+        prepay_spent_usd,
+        calls_in_cycle,
+        today_spent_usd,
+        today_calls,
+        ..
+    } = *totals;
+    let recent = totals.recent.clone();
     let spent_usd = cloud_credit_spent_usd + prepay_spent_usd;
-    let recent = cycle_entries.into_iter().rev().take(30).cloned().collect();
 
     let deposit = state.deposit_usd.max(0.0);
     let cloud_credit_remaining_usd = if state.exhausted_402_at.is_some() {
@@ -797,7 +891,7 @@ pub fn summarize_wallet(
         state
             .cloud_credits
             .iter()
-            .zip(rem_per_grant)
+            .zip(totals.rem_per_grant.iter().copied())
             .filter(|(g, _)| g.granted_at <= now && g.expires_at.is_none_or(|x| now < x))
             .map(|(_, r)| r)
             .fold(0.0, |a, b| a + b)
@@ -807,7 +901,8 @@ pub fn summarize_wallet(
     } else {
         (deposit - prepay_spent_usd).max(0.0)
     };
-    let remaining_usd = cloud_credit_remaining_usd + prepay_remaining_usd;
+    let remaining_usd =
+        (cloud_credit_remaining_usd + prepay_remaining_usd - activity.reserved_usd).max(0.0);
     let total_budget_usd = deposit + cloud_credit_spent_usd + cloud_credit_remaining_usd;
     let saturation_pct = if state.exhausted_402_at.is_some() || total_budget_usd <= 0.0 {
         100.0
@@ -846,96 +941,89 @@ pub fn summarize_wallet(
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct Marker {
     /// Estimated cost, counted against the deposit until the real cost is logged.
     est_usd: f64,
-    /// The owner's start time, so a reused pid does not keep a dead marker alive.
-    started: u64,
+    /// The row to log if the owner dies before it can log the real one. Absent when nothing is
+    /// bought while the marker is held (a batch still uploading).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call: Option<LedgerEntry>,
 }
 
-#[cfg(target_os = "linux")]
-fn process_start_ticks(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // The command name may hold spaces and parentheses; fields resume after the last one.
-    stat.rsplit_once(')')?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_start_ticks(_pid: u32) -> Option<u64> {
-    None
-}
-
-/// Marker file kept on disk while a paid Gemini API call is in flight.
+/// Marker kept in `active/` while a paid Gemini API call is in flight. Its owner holds a lock on
+/// `<marker>.lock` for as long as it lives, so who is alive never depends on seeing its pid.
 pub struct ActiveGuard {
     path: PathBuf,
+    lock: Option<FileLock>,
+}
+
+fn marker_lock_path(marker: &Path) -> PathBuf {
+    marker.with_extension("lock")
 }
 
 impl ActiveGuard {
-    pub fn acquire(dir: &Path, est_usd: f64) -> Result<Self> {
-        let pid = std::process::id();
-        let suffix = unique_suffix();
-        let path = dir.join(&suffix);
-        let guard = Self { path };
-        guard.write(Marker {
-            est_usd,
-            started: process_start_ticks(pid).unwrap_or(0),
-        })?;
+    /// `call` is what to log at its estimate if this process dies before `release_estimate`.
+    pub fn acquire(dir: &Path, est_usd: f64, call: Option<LedgerEntry>) -> Result<Self> {
+        let path = dir.join(format!("{}.json", unique_suffix()));
+        // Locked before the marker exists, so nobody ever sees one that looks abandoned.
+        let lock = FileLock::exclusive(&marker_lock_path(&path))?;
+        let guard = Self {
+            path,
+            lock: Some(lock),
+        };
+        guard.write(&Marker { est_usd, call })?;
         Ok(guard)
     }
 
-    fn write(&self, marker: Marker) -> Result<()> {
-        write_atomic(&self.path, serde_json::to_string(&marker)?.as_bytes())
+    fn write(&self, marker: &Marker) -> Result<()> {
+        write_atomic(&self.path, serde_json::to_string(marker)?.as_bytes())
     }
 
     /// Stop counting the estimate: something else on disk now accounts for it.
     pub fn release_estimate(&self) -> Result<()> {
-        self.write(Marker {
-            est_usd: 0.0,
-            started: process_start_ticks(std::process::id()).unwrap_or(0),
-        })
+        self.write(&Marker::default())
     }
 }
 
 impl Drop for ActiveGuard {
     fn drop(&mut self) {
+        // The marker goes first: a lock without one is only litter, never a dead call.
         let _ = std::fs::remove_file(&self.path);
+        self.lock.take();
+        let _ = std::fs::remove_file(marker_lock_path(&self.path));
     }
 }
 
-fn marker_is_alive(path: &Path, marker: &Marker) -> bool {
-    let Some(pid) = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .and_then(|n| n.split_once('-'))
-        .and_then(|(pid, _)| pid.parse::<u32>().ok())
-    else {
-        return false;
-    };
-    #[cfg(target_os = "linux")]
-    {
-        match process_start_ticks(pid) {
-            Some(t) => marker.started == 0 || marker.started == t,
-            None => false,
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (pid, marker);
-        std::fs::metadata(path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|mt| mt.elapsed().is_ok_and(|d| d.as_secs() < 900))
-    }
+fn read_marker(path: &Path) -> Option<Marker> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    Some(serde_json::from_str(&raw).unwrap_or_default())
 }
 
-/// How many calls are in flight and their estimated cost. Clears markers of dead processes.
-pub fn live_markers(dir: &Path) -> (usize, f64) {
+/// Log a dead call at its estimate and drop its marker. The caller holds the marker's lock.
+fn settle_dead(path: &Path, marker: Marker, ledger: &Path) -> Result<()> {
+    if let Some(call) = marker.call.filter(|_| marker.est_usd > 0.0) {
+        append_ledger_entry(
+            ledger,
+            &LedgerEntry {
+                cost_usd: marker.est_usd,
+                estimated: true,
+                http_status: 0,
+                error: Some(
+                    "tender stopped before the answer arrived, so the outcome is unknown. It may have been billed."
+                        .into(),
+                ),
+                ..call
+            },
+        )?;
+    }
+    std::fs::remove_file(path).with_context(|| format!("removing {}", path.display()))
+}
+
+/// How many calls are in flight and their estimated cost. A call whose process died is logged at
+/// its estimate, since it may have been billed; until that works it stays reserved.
+pub fn live_markers(dir: &Path, ledger: &Path) -> (usize, f64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0.0);
     };
@@ -944,18 +1032,31 @@ pub fn live_markers(dir: &Path) -> (usize, f64) {
     for entry in entries.flatten() {
         let p = entry.path();
         let hidden = entry.file_name().to_string_lossy().starts_with('.');
-        if hidden || !p.is_file() {
+        if hidden || p.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let marker: Marker = std::fs::read_to_string(&p)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
-        if marker_is_alive(&p, &marker) {
-            alive += 1;
-            est += marker.est_usd.max(0.0);
-        } else {
-            let _ = std::fs::remove_file(&p);
+        let Some(marker) = read_marker(&p) else {
+            continue;
+        };
+        let lock_path = marker_lock_path(&p);
+        match FileLock::probe(&lock_path) {
+            Ok(Some(_held)) => {
+                // Its owner may have finished, or someone else may have settled it, meanwhile.
+                let Some(marker) = read_marker(&p) else {
+                    let _ = std::fs::remove_file(&lock_path);
+                    continue;
+                };
+                let usd = marker.est_usd.max(0.0);
+                if settle_dead(&p, marker, ledger).is_err() {
+                    est += usd;
+                    continue;
+                }
+                let _ = std::fs::remove_file(&lock_path);
+            }
+            Ok(None) | Err(_) => {
+                alive += 1;
+                est += marker.est_usd.max(0.0);
+            }
         }
     }
     (alive, est)
@@ -1129,29 +1230,65 @@ mod tests {
     }
 
     #[test]
-    fn markers_count_while_held_and_dead_ones_are_cleared() {
+    fn markers_count_while_held_and_a_dead_call_is_logged_once() {
         let dir = TempDir::new("markers");
-        let a = ActiveGuard::acquire(dir.path(), 0.25).unwrap();
-        let b = ActiveGuard::acquire(dir.path(), 0.50).unwrap();
-        assert_eq!(live_markers(dir.path()).0, 2);
-        assert!((live_markers(dir.path()).1 - 0.75).abs() < 1e-9);
+        let active = dir.path().join("active");
+        let ledger = dir.path().join("ledger.jsonl");
+        let live = || live_markers(&active, &ledger);
+        let a = ActiveGuard::acquire(&active, 0.25, Some(row(0.0))).unwrap();
+        let b = ActiveGuard::acquire(&active, 0.50, None).unwrap();
+        assert_eq!(live().0, 2);
+        assert!((live().1 - 0.75).abs() < 1e-9);
         a.release_estimate().unwrap();
-        assert!((live_markers(dir.path()).1 - 0.50).abs() < 1e-9);
+        assert!((live().1 - 0.50).abs() < 1e-9);
         drop((a, b));
-        assert_eq!(live_markers(dir.path()).0, 0);
+        assert_eq!(live(), (0, 0.0));
+        assert_eq!(std::fs::read_dir(&active).unwrap().count(), 0);
+        assert!(!ledger.exists());
 
-        let dead = dir.path().join("4194305-dead");
-        std::fs::write(&dead, "{\"est_usd\":9.0,\"started\":1}").unwrap();
-        assert_eq!(live_markers(dir.path()), (0, 0.0));
-        assert!(!dead.exists());
+        let dead = |est: f64, call: Option<LedgerEntry>| {
+            let raw = serde_json::to_string(&Marker { est_usd: est, call }).unwrap();
+            std::fs::write(active.join(format!("{est}-dead.json")), raw).unwrap();
+        };
+        dead(0.04, Some(row(0.0)));
+        // A batch that was still uploading bought nothing.
+        dead(9.0, None);
+        assert_eq!(live(), (0, 0.0));
+        assert_eq!(live(), (0, 0.0));
+        let rows = Ledger::load(&ledger).unwrap().entries;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].estimated && (rows[0].cost_usd - 0.04).abs() < 1e-9);
 
-        #[cfg(target_os = "linux")]
-        {
-            // This pid is alive, but the marker's owner started at another time.
-            let reused = dir.path().join(format!("{}-reused", std::process::id()));
-            std::fs::write(&reused, "{\"est_usd\":9.0,\"started\":1}").unwrap();
-            assert_eq!(live_markers(dir.path()), (0, 0.0));
-        }
+        // While the ledger cannot be written, the money stays reserved.
+        dead(0.07, Some(row(0.0)));
+        assert_eq!(live_markers(&active, dir.path()), (0, 0.07));
+    }
+
+    #[test]
+    fn a_month_is_granted_once_when_the_clock_or_the_reset_time_moves() {
+        let cfg = |time: &str| CloudCreditConfig {
+            monthly_usd: 100.0,
+            reset_day: Some(1),
+            reset_time: time.into(),
+            reset_tz: "utc".into(),
+            valid_months: 12,
+            since: None,
+        };
+        let mut s = State {
+            cloud_credit_synced_through: Some(ts("2027-01-10T00:00:00Z")),
+            ..State::default()
+        };
+        sync_cloud_credits_in_state(&mut s, &cfg("00:00"), ts("2027-02-01T06:00:00Z"));
+        assert_eq!(s.cloud_credits.len(), 1);
+        sync_cloud_credits_in_state(&mut s, &cfg("05:00"), ts("2027-02-01T07:00:00Z"));
+        assert_eq!(s.cloud_credits.len(), 1, "a later reset_time");
+        // As if granted from a clock an hour ahead, whose February began in January UTC.
+        s.cloud_credits[0].granted_at = ts("2027-01-31T23:00:00Z");
+        s.cloud_credit_synced_through = Some(ts("2027-01-31T23:00:00Z"));
+        sync_cloud_credits_in_state(&mut s, &cfg("00:00"), ts("2027-02-01T07:00:00Z"));
+        assert_eq!(s.cloud_credits.len(), 1, "a move west");
+        sync_cloud_credits_in_state(&mut s, &cfg("00:00"), ts("2027-03-01T07:00:00Z"));
+        assert_eq!(s.cloud_credits.len(), 2);
     }
 
     fn ts(raw: &str) -> DateTime<Utc> {
@@ -1182,6 +1319,7 @@ mod tests {
                 granted_at: t_grant,
                 expires_at: credit_expiry(t_grant, 12),
                 source: "manual".into(),
+                month: None,
                 note: None,
             }],
             ..State::default()
@@ -1219,6 +1357,7 @@ mod tests {
                     granted_at: g2_at,
                     expires_at: Some(ts("2026-06-01T00:00:00Z")),
                     source: "monthly".into(),
+                    month: None,
                     note: None,
                 },
                 CreditGrant {
@@ -1226,6 +1365,7 @@ mod tests {
                     granted_at: g1_at,
                     expires_at: Some(ts("2026-04-01T00:00:00Z")),
                     source: "monthly".into(),
+                    month: None,
                     note: None,
                 },
             ],
@@ -1268,6 +1408,7 @@ mod tests {
                 granted_at: t_grant,
                 expires_at: credit_expiry(t_grant, 12),
                 source: "manual".into(),
+                month: None,
                 note: None,
             }],
             ..State::default()
@@ -1297,6 +1438,7 @@ mod tests {
                 granted_at: t_grant,
                 expires_at: credit_expiry(t_grant, 12),
                 source: "manual".into(),
+                month: None,
                 note: None,
             }],
             ..State::default()

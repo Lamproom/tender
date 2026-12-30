@@ -189,6 +189,8 @@ impl Rig {
             .env("TENDER_ANTIGRAVITY_BRAIN_DIR", self.path("brain"))
             .env("TENDER_API_ROOT", &self.api)
             .env("TENDER_SUNO_ROOT", &self.api)
+            .env("TENDER_ELEVENLABS_ROOT", &self.api)
+            .env("TENDER_MESHY_ROOT", &self.api)
             .stdin(Stdio::null());
         if self.key {
             c.env("NANO_BANANA_API_KEY", KEY);
@@ -638,7 +640,8 @@ fn one_bad_batch_does_not_hide_the_others() {
         rig.manifest(&[id]);
         rig.submit(0, &["--name", id]);
     }
-    rig.age("gone", 3);
+    // Past the 48 hours Google keeps a batch.
+    rig.age("gone", 60);
     let out = rig.run(&["batch", "collect", "--all", "--json"]);
     assert_eq!(out.status.code(), Some(1));
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -1301,4 +1304,172 @@ fn cloud_credit_cli_and_monthly_sync_extend_budget_before_prepay() {
     let m2: Value =
         serde_json::from_str(&rig.expect(0, &["cloud-credit", "list", "--json"])).unwrap();
     assert!(close(m2["remaining_usd"].as_f64().unwrap(), 40.0));
+}
+
+fn wait_until(what: &str, ready: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !ready() {
+        assert!(start.elapsed() < Duration::from_secs(10), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_killed_call_is_logged_at_its_estimate() {
+    let fake = Fake::start(|_| {
+        std::thread::sleep(Duration::from_secs(20));
+        None
+    });
+    let rig = Rig::new(&fake);
+    let mut call = rig.spawn(&rig.gen_args("a.png"));
+    wait_until("no request", || !fake.requests().is_empty());
+    // A caller with another runtime directory still sees the call in flight.
+    let out = rig
+        .cmd(&["status", "--json"])
+        .env("TENDER_RUNTIME_DIR", rig.path("run/other"))
+        .output()
+        .unwrap();
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(close(
+        v["wallet"]["remaining_usd"].as_f64().unwrap(),
+        99.959
+    ));
+    assert!(rig.rows().is_empty());
+    call.kill().unwrap();
+    call.wait().unwrap();
+    for _ in 0..2 {
+        rig.expect(0, &["status"]);
+        assert_eq!(rig.rows().len(), 1);
+    }
+    let row = &rig.rows()[0];
+    assert_eq!(row["estimated"], json!(true));
+    assert!(row["error"].as_str().unwrap().contains("unknown"));
+    assert!(close(rig.spent(), 0.041));
+}
+
+#[test]
+fn a_depleted_balance_is_not_a_rate_limit() {
+    let fake = Fake::start(|_| status(429, "Your prepayment credits are depleted."));
+    let rig = Rig::new(&fake);
+    rig.expect(1, &rig.gen_args("a.png"));
+    assert!(rig.state()["exhausted_402_at"].is_string());
+    rig.expect(5, &rig.gen_args("a.png"));
+    assert_eq!(fake.requests().len(), 1);
+}
+
+#[test]
+fn a_cancelled_batch_keeps_the_images_that_finished_first() {
+    let fake = Fake::start(|r| match (r.method.as_str(), r.path.ends_with(":cancel")) {
+        (_, true) => ok(json!({})),
+        ("POST", _) => {
+            let v: Value = serde_json::from_str(&r.body).unwrap();
+            let name = v["batch"]["displayName"].as_str().unwrap();
+            let id = name.split('-').next().unwrap();
+            ok(
+                json!({"name": format!("batches/{id}"), "metadata": {"state": "BATCH_STATE_PENDING"}}),
+            )
+        }
+        _ if r.path.ends_with("empty") => ok(batch("empty", "BATCH_STATE_CANCELLED", &[])),
+        _ => ok(batch("part", "BATCH_STATE_CANCELLED", &["a"])),
+    });
+    let rig = Rig::new(&fake);
+    rig.manifest(&["a", "b"]);
+    rig.submit(0, &["--name", "part"]);
+    rig.manifest(&["c"]);
+    rig.submit(0, &["--name", "empty"]);
+    let text = rig.expect(0, &["batch", "cancel", "part", "empty"]);
+    assert!(text.contains("tender batch collect part"), "{text}");
+    assert_eq!(rig.records(), ["part.json"]);
+    rig.expect(3, &["batch", "collect", "--all"]);
+    assert!(rig.path("work/a.png").is_file());
+    assert!(close(rig.spent(), BATCH_COST));
+    assert!(rig.records().is_empty());
+}
+
+#[test]
+fn a_finished_batch_the_api_forgets_is_still_paid_for() {
+    let gone = Arc::new(Mutex::new(false));
+    let g = gone.clone();
+    let fake = Fake::start(move |r| match r.method.as_str() {
+        "POST" => ok(json!({"name": "batches/b1", "metadata": {"state": "BATCH_STATE_PENDING"}})),
+        _ if *g.lock().unwrap() => status(404, "not found"),
+        _ => ok(batch("b1", "BATCH_STATE_SUCCEEDED", &["a"])),
+    });
+    let rig = Rig::new(&fake);
+    rig.manifest(&["a"]);
+    rig.submit(0, &[]);
+    rig.expect(0, &["batch", "status", "b1"]);
+    *gone.lock().unwrap() = true;
+    // One 404 within its lifetime proves nothing.
+    rig.age("b1", 3);
+    rig.expect(1, &["batch", "collect", "b1"]);
+    assert_eq!(rig.records(), ["b1.json"]);
+    rig.age("b1", 60);
+    let text = rig.expect(3, &["batch", "collect", "b1"]);
+    assert!(text.contains("was logged"), "{text}");
+    assert!(rig.records().is_empty());
+    assert!(close(rig.spent(), 0.020));
+}
+
+#[test]
+fn a_lock_during_an_upload_stops_the_batch() {
+    let root: Arc<Mutex<String>> = Arc::default();
+    let at = root.clone();
+    let fake = Fake::start(move |r| {
+        if r.path == "/upload/v1beta/files" {
+            let url = format!("{}/session/1", at.lock().unwrap());
+            return Some((200, String::new(), vec![("x-goog-upload-url", url)]));
+        }
+        std::thread::sleep(Duration::from_millis(1500));
+        ok(json!({"file": {"name": "files/in1"}}))
+    });
+    *root.lock().unwrap() = fake.root.clone();
+    let rig = Rig::new(&fake);
+    rig.manifest(&["a"]);
+    let submit = rig.spawn(&["batch", "submit", "m.jsonl", "--allow-paid", "--file-mode"]);
+    wait_until("no upload", || fake.requests().len() == 2);
+    rig.expect(0, &["lock"]);
+    assert_eq!(submit.wait_with_output().unwrap().status.code(), Some(5));
+    assert_eq!(fake.requests().len(), 2);
+    assert!(rig.records().is_empty() && rig.rows().is_empty());
+}
+
+#[test]
+fn a_missing_broker_does_not_lose_the_suno_reading() {
+    let suno = FakeSuno::start();
+    let mut rig = suno_rig(&suno);
+    rig.key = false;
+    sign_in(&rig);
+    std::fs::write(
+        rig.path("config/config.toml"),
+        "[credits.suno]\ndownloads = 60\n[credits.meshy]\nallowance = 3000\n",
+    )
+    .unwrap();
+    std::fs::remove_file(rig.path("state/credits.json")).unwrap();
+    let broker = rig.path("bin/broker");
+    std::fs::write(&broker, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rig.expect(1, &["credits", "read", "--if-granted", "--quiet"]);
+    let saved = std::fs::read_to_string(rig.path("state/credits.json")).unwrap();
+    assert!(saved.contains("8860"), "{saved}");
+}
+
+#[test]
+fn doctor_passes_without_the_optional_parts_and_hide_needs_no_drawer() {
+    let fake = Fake::start(|_| ok(image_reply()));
+    let mut rig = Rig::new(&fake);
+    rig.key = false;
+    let broker = rig.path("bin/broker");
+    std::fs::write(&broker, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&broker, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = rig.run(&["doctor", "--json"]);
+    let v: Value = serde_json::from_slice(&text.stdout).unwrap();
+    let failed: Vec<&Value> = v["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["level"] == json!("fail") && c["name"] != json!("board"))
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    rig.expect(0, &["hide"]);
 }

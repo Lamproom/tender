@@ -92,7 +92,7 @@ pub fn load_credits(ctx: &Ctx, now: DateTime<Utc>) -> (Vec<ServiceView>, Vec<Spe
 }
 
 pub fn activity(paths: &Paths, now: DateTime<Utc>) -> Activity {
-    let (in_flight, marker_usd) = live_markers(&paths.active_dir());
+    let (in_flight, marker_usd) = live_markers(&paths.active_dir(), &paths.ledger_file());
     let mut act = count_batches(&paths.batches_dir(), now);
     act.in_flight = in_flight;
     act.reserved_usd += marker_usd;
@@ -291,14 +291,14 @@ impl SnapshotCache {
             self.state = None;
         }
 
-        let (in_flight, marker_usd) = live_markers(&paths.active_dir());
+        let (in_flight, marker_usd) = live_markers(&paths.active_dir(), &paths.ledger_file());
         let mut act = self.batches.count(&paths.batches_dir(), now);
         act.in_flight = in_flight;
         act.reserved_usd += marker_usd;
 
-        let led = self.ledger.load(&paths.ledger_file())?;
-        let wallet = summarize_wallet(&state, &led.entries, &ctx.cfg, now, act);
-        let problems = collect_problems(&led.bad_lines, act.batches_unreadable);
+        let bad_lines = self.ledger.load(&paths.ledger_file())?.bad_lines.clone();
+        let wallet = self.ledger.summarize(&state, &ctx.cfg, now, act);
+        let problems = collect_problems(&bad_lines, act.batches_unreadable);
 
         let mut credit_problems = Vec::new();
         let credits_state =
