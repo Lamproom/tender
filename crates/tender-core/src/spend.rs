@@ -265,20 +265,43 @@ fn read_body_string(
 fn get_json_status_with_agent(
     agent: &ureq::Agent,
     url: &str,
+    allowed_root: &str,
     headers: &[(&str, &str)],
     secrets: &[&str],
 ) -> Result<(u16, serde_json::Value)> {
-    let mut req = agent.get(url);
-    for (k, v) in headers {
-        req = req.header(*k, *v);
+    let base = allowed_root.trim_end_matches('/');
+    let same_prefix = format!("{base}/");
+    let mut current = url.to_string();
+    for _ in 0..=3 {
+        let mut req = agent.get(&current);
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let mut resp = req.call().map_err(|e| {
+            anyhow::anyhow!("GET {current}: {}", scrub_many(secrets, &e.to_string()))
+        })?;
+        let status = resp.status().as_u16();
+        if matches!(status, 301 | 302 | 307 | 308) {
+            let loc = resp
+                .headers()
+                .get("location")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim);
+            let next = match loc {
+                Some(l) if l.starts_with('/') && !l.starts_with("//") => {
+                    format!("{base}{l}")
+                }
+                Some(l) if l.starts_with(&same_prefix) => l.to_string(),
+                _ => return Ok((status, serde_json::Value::Null)),
+            };
+            current = next;
+            continue;
+        }
+        let body = read_body_string(&mut resp, "GET", &current, secrets)?;
+        let parsed = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
+        return Ok((status, parsed));
     }
-    let mut resp = req
-        .call()
-        .map_err(|e| anyhow::anyhow!("GET {url}: {}", scrub_many(secrets, &e.to_string())))?;
-    let status = resp.status().as_u16();
-    let body = read_body_string(&mut resp, "GET", url, secrets)?;
-    let parsed = serde_json::from_str(&body).unwrap_or(serde_json::Value::Null);
-    Ok((status, parsed))
+    Ok((310, serde_json::Value::Null))
 }
 
 fn get_json_with_agent(
@@ -486,6 +509,7 @@ fn github_account_usage(
         let is_public = match get_json_status_with_agent(
             agent,
             &format!("{root}/repos/{owner}/{repo}"),
+            root,
             headers,
             secrets,
         ) {
@@ -1830,6 +1854,8 @@ mod tests {
                 }
                 let body_bytes = header_end.map(|e| &req[e..]).unwrap_or(&[]);
                 let body_str = String::from_utf8_lossy(body_bytes);
+                let loc_moved = format!("http://127.0.0.1:{port}/repositories/42");
+                let mut extra_hdr = String::new();
                 let (status, body) = if path == "/v4/account" {
                     (200, r#"{"balance": 0.0, "balance_uninvoiced": 14.37}"#)
                 } else if path == "/v4/account/transfer" {
@@ -1889,7 +1915,7 @@ mod tests {
                 } else if path.starts_with("/users/nate/settings/billing/usage") {
                     (
                         200,
-                        r#"{"usageItems": [{"date": "2026-12-01", "netAmount": 0.0, "grossAmount": 1.0, "repositoryName": "pub"}]}"#,
+                        r#"{"usageItems": [{"date": "2026-12-01", "netAmount": 0.0, "grossAmount": 1.0, "repositoryName": "pub"}, {"date": "2026-12-01", "netAmount": 0.0, "grossAmount": 3.0, "repositoryName": "moved"}, {"date": "2026-12-01", "netAmount": 0.0, "grossAmount": 0.5, "repositoryName": "evil"}]}"#,
                     )
                 } else if path == "/orgs/myorg" {
                     (200, r#"{"plan": {"name": "team", "seats": 1}}"#)
@@ -1898,8 +1924,14 @@ mod tests {
                         200,
                         r#"{"usageItems": [{"date": "2026-12-01", "netAmount": 2.0, "grossAmount": 5.5, "repositoryName": "priv"}]}"#,
                     )
-                } else if path == "/repos/nate/pub" {
+                } else if path == "/repos/nate/pub" || path == "/repositories/42" {
                     (200, r#"{"private": false}"#)
+                } else if path == "/repos/nate/moved" {
+                    extra_hdr = format!("Location: {loc_moved}\r\n");
+                    (301, r#"{}"#)
+                } else if path == "/repos/nate/evil" {
+                    extra_hdr = "Location: https://evil.example/leak\r\n".into();
+                    (301, r#"{}"#)
                 } else if path == "/repos/myorg/priv" {
                     (404, r#"{"message": "Not Found"}"#)
                 } else {
@@ -1907,7 +1939,7 @@ mod tests {
                 };
                 write!(
                     sock,
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{extra_hdr}\r\n{body}",
                     body.len()
                 )
                 .unwrap();
@@ -1955,11 +1987,12 @@ mod tests {
         assert!(b2_detail.contains("1 hidden"), "{b2_detail}");
         assert!(b2_detail.contains("1 unfinished"), "{b2_detail}");
 
-        // Pro ($4) + Team ($4) + net ($2) = $10; private gross ($5.50) > net ($2)
+        // Pro ($4) + Team ($4) + net ($2) = $10; moved public repo ignored ($3.0),
+        // cross-origin redirect not followed ($0.5) + priv ($5.5) = $6.0
         let gh = poll_live("github", &cfg, &wallet, now).unwrap();
         assert!((gh.usd - 10.0).abs() < 1e-6, "{gh:?}");
-        assert_eq!(gh.usage_usd, Some(5.5));
-        assert!(gh.detail.unwrap().contains("priv $5.50"));
+        assert_eq!(gh.usage_usd, Some(6.0));
+        assert!(gh.detail.unwrap().contains("priv $6.00"));
 
         let _ = std::net::TcpStream::connect(("127.0.0.1", port)).and_then(|mut s| {
             write!(
