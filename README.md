@@ -196,6 +196,33 @@ font = "Iosevka"   # unset keeps the shared drawer font
 
 Add `[budget]` and `[subscriptions.<key>]` entries (plus optional `subscriptions_files` for private household bills kept outside shared dot-files) to track recurring subscriptions, annual renewals, and metered cloud spend in the Tier 5 Spend & Renewal Ledger window (`tender open`, or `o` in the drawer).
 
+```toml
+[budget]
+monthly_cap_usd = 0.0          # total monthly spend cap in USD (0 disables)
+spike_pct = 135                # alert when metered spend hits this % of baseline (0 disables)
+renewal_warn_days = 30         # normal Telegraph notice window for renewals
+renewal_urgent_days = 7        # urgent Telegraph notice and lamp window
+telegraph_alerts = true        # send deduplicated alerts via notify-send (Telegraph)
+spend_read_every_mins = 60     # background --if-granted poll interval (0 disables)
+
+# subscriptions_files = ["~/.config/tender/subscriptions.toml"]
+
+[subscriptions.cloudflare]
+name = "Cloudflare"            # optional display name
+category = "cloud"             # grouping category (defaults to "other")
+amount_usd = 5.0               # recurring price per cadence, or baseline for metered
+cadence = "monthly"            # monthly, quarterly, annual, or metered
+# renew_date = "2027-06-15"    # explicit next renewal date (YYYY-MM-DD)
+# renew_day = 15               # day of month (1-31) when renew_date is unset
+auto_renew = true              # whether the subscription renews automatically
+# monthly_cap_usd = 10.0       # optional per-service cap (0 flags spend above $0)
+# orgs = ["MyOrg"]             # GitHub orgs to poll when poller = "github"
+alert_on_usage = false         # alert on any non-zero metered usage this month
+poller = "cloudflare"          # manual, cloudflare, linode, b2, github, or gemini-prepay
+url = "https://dash.cloudflare.com/"
+# note = "Workers Paid plan"   # optional note shown in the ledger
+```
+
 - `monthly_cap_usd = 0.0` is supported on `[subscriptions.<key>]` to alert on any spend above `$0`.
 - `alert_on_usage = true` emits a Telegraph and lamp warning whenever non-zero metered or private usage is recorded for the current month.
 - `orgs = ["MyOrg"]` polls GitHub organization billing and private repository compute alongside the authenticated user when `poller = "github"`.
