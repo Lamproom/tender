@@ -155,7 +155,7 @@ fn read(rest: &[String]) -> Result<i32> {
     let ctx = Ctx::from_env()?;
     let quiet = a.flag("--quiet");
     let if_granted = a.flag("--if-granted");
-    let targets: Vec<(String, SubscriptionConfig)> = if !a.positional.is_empty() {
+    let mut targets: Vec<(String, SubscriptionConfig)> = if !a.positional.is_empty() {
         a.positional
             .iter()
             .map(|k| {
@@ -190,10 +190,45 @@ fn read(rest: &[String]) -> Result<i32> {
     let now = Utc::now();
     let snap = Snapshot::load(&ctx, &mut TranscriptScanner::default(), now)?;
     let has_env = |name: &str| std::env::var(name).is_ok_and(|v| !v.trim().is_empty());
+    let listed_secrets = if !broker::is_wrapped() {
+        broker::secrets().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let cf_has_billing = has_env("CLOUDFLARE_BILLING_TOKEN")
+        || listed_secrets
+            .iter()
+            .any(|(n, _)| n == "CLOUDFLARE_BILLING_TOKEN");
+    let effective_keys = |poller: &str| -> &'static [&'static str] {
+        if poller == "cloudflare" && cf_has_billing {
+            &["CLOUDFLARE_BILLING_TOKEN", "CLOUDFLARE_ACCOUNT_ID"]
+        } else {
+            poller_keys(poller)
+        }
+    };
+
+    if if_granted {
+        let spend_state = SpendState::load(&ctx.paths.spend_file()).unwrap_or_default();
+        targets.retain(|(k, sub)| {
+            if sub.poller() != "b2" {
+                return true;
+            }
+            !matches!(
+                spend_state.metered.get(k),
+                Some(rec)
+                    if rec.source == SpendSource::Live
+                        && rec.last_error.is_none()
+                        && (now - rec.read_at).num_hours() < 24
+            )
+        });
+        if targets.is_empty() {
+            return Ok(0);
+        }
+    }
 
     let mut needed_keys: Vec<&'static str> = Vec::new();
     for (_, sub) in &targets {
-        for &env in poller_keys(sub.poller()) {
+        for &env in effective_keys(sub.poller()) {
             if !has_env(env) && !needed_keys.contains(&env) {
                 needed_keys.push(env);
             }
@@ -203,21 +238,20 @@ fn read(rest: &[String]) -> Result<i32> {
     if !needed_keys.is_empty() && !broker::is_wrapped() {
         let mut chosen: Vec<String> = targets.iter().map(|(k, _)| k.clone()).collect();
         if if_granted {
-            let live: Vec<String> = broker::secrets()
-                .unwrap_or_default()
-                .into_iter()
+            let live: Vec<&str> = listed_secrets
+                .iter()
                 .filter(|(_, g)| *g)
-                .map(|(n, _)| n)
+                .map(|(n, _)| n.as_str())
                 .collect();
             chosen.retain(|k| {
                 let Some((_, sub)) = targets.iter().find(|(tk, _)| tk == k) else {
                     return false;
                 };
-                poller_keys(sub.poller())
+                effective_keys(sub.poller())
                     .iter()
-                    .all(|e| has_env(e) || live.iter().any(|n| n == e))
+                    .all(|e| has_env(e) || live.contains(e))
             });
-            needed_keys.retain(|e| live.iter().any(|n| n == e));
+            needed_keys.retain(|e| live.contains(e));
         }
         if !chosen.is_empty() && !needed_keys.is_empty() {
             let mut args = vec!["spend".to_string(), "read".to_string()];
@@ -239,7 +273,7 @@ fn read(rest: &[String]) -> Result<i32> {
     let mut failed = 0;
     for (key, sub) in &targets {
         let poller = sub.poller();
-        let missing: Vec<&str> = poller_keys(poller)
+        let missing: Vec<&str> = effective_keys(poller)
             .iter()
             .copied()
             .filter(|e| !has_env(e))
@@ -275,7 +309,15 @@ fn read(rest: &[String]) -> Result<i32> {
     if !updates.is_empty() || !errors.is_empty() {
         SpendState::update(&ctx.paths.spend_file(), |st| {
             for (k, r) in updates {
-                st.record_metered(&k, &r.month, r.usd, SpendSource::Live, r.detail, now);
+                st.record_metered_with_usage(
+                    &k,
+                    &r.month,
+                    r.usd,
+                    r.usage_usd,
+                    SpendSource::Live,
+                    r.detail,
+                    now,
+                );
             }
             for (k, err) in errors {
                 st.record_error(&k, err, now);

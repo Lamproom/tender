@@ -245,6 +245,8 @@ fn demo_data() -> (Config, Snapshot, chrono::DateTime<Utc>) {
                 renew_day: None,
                 auto_renew: true,
                 monthly_cap_usd: cap,
+                orgs: Vec::new(),
+                alert_on_usage: false,
                 poller: Some(poller.into()),
                 url: Some("https://example.com/billing".into()),
                 note: None,

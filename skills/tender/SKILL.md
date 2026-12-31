@@ -78,3 +78,8 @@ A `gen` that is killed (a tool timeout, say) may still have been billed, so tend
 - **ElevenLabs and Meshy:** after spending, run `tender credits read elevenlabs` (or `meshy`) in the same hour; the broker grant you just used is still live, so it asks nothing. Without a fresh grant, `tender credits spend <name> <credits> --what ... --tag ...` instead.
 - Never edit `[credits.*]` in Nate's config to match what you saw. When tender prints a suggestion (`set reset_day = 11`), pass it on to Nate.
 
+## Recurring spend and renewals
+
+`tender spend` summarizes recurring subscriptions, renewals, and metered cloud spend (`summary`, `read`, `set`, `check`). `[subscriptions.<key>]` supports `monthly_cap_usd = 0.0`, `alert_on_usage = true` (warn on any non-zero metered/private usage), and `orgs = [...]` for `poller = "github"`. `poller = "cloudflare"` prefers `CLOUDFLARE_BILLING_TOKEN` when present and otherwise uses `CLOUDFLARE_API_TOKEN` with `Billing Read` and `Account Analytics Read`. Background `tender spend read --if-granted` scans Backblaze B2 at most once every 24 hours.
+
+

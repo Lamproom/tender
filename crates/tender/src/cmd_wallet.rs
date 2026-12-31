@@ -835,10 +835,17 @@ pub fn doctor(rest: &[String]) -> Result<i32> {
                 if keys.is_empty() {
                     continue;
                 }
+                let has_cf_billing = sub.poller() == "cloudflare"
+                    && (std::env::var("CLOUDFLARE_BILLING_TOKEN")
+                        .is_ok_and(|v| !v.trim().is_empty())
+                        || listed.iter().any(|(n, _)| n == "CLOUDFLARE_BILLING_TOKEN"));
                 let missing: Vec<&str> = keys
                     .iter()
                     .copied()
                     .filter(|env| {
+                        if *env == "CLOUDFLARE_API_TOKEN" && has_cf_billing {
+                            return false;
+                        }
                         !std::env::var(env).is_ok_and(|v| !v.trim().is_empty())
                             && !listed.iter().any(|(n, _)| n == env)
                     })

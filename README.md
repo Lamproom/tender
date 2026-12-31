@@ -192,6 +192,16 @@ The drawer looks like every other bar-anchor drawer (Switchyard's palette and a 
 font = "Iosevka"   # unset keeps the shared drawer font
 ```
 
+## Spend and renewals
+
+Add `[budget]` and `[subscriptions.<key>]` entries (plus optional `subscriptions_files` for private household bills kept outside shared dot-files) to track recurring subscriptions, annual renewals, and metered cloud spend in the Tier 5 Spend & Renewal Ledger window (`tender open`, or `o` in the drawer).
+
+- `monthly_cap_usd = 0.0` is supported on `[subscriptions.<key>]` to alert on any spend above `$0`.
+- `alert_on_usage = true` emits a Telegraph and lamp warning whenever non-zero metered or private usage is recorded for the current month.
+- `orgs = ["MyOrg"]` polls GitHub organization billing and private repository compute alongside the authenticated user when `poller = "github"`.
+- For `poller = "cloudflare"`, Tender uses `CLOUDFLARE_BILLING_TOKEN` if present in `broker`, falling back to `CLOUDFLARE_API_TOKEN` (requiring `Billing Read` and `Account Analytics Read` for spend policies and GraphQL meter overage).
+- For `poller = "b2"`, Tender handles bucket-scoped keys and paginates `b2_list_file_versions` to estimate storage cost; background `--if-granted` polls run at most once per 24 hours.
+
 Its keys are the ones every drawer shares: `1`-`3`, Tab and Shift+Tab switch tabs, and Esc steps back out of a service's detail view, then closes the drawer. Tender's own: `r` reads balances (only the open service's in its detail view), `l` locks or unlocks paid API calls, `o` opens the Tier 5 Spend & Renewal Ledger window, `b` opens billing, Backspace leaves a detail view. Letters never act with Ctrl, Alt or Super held, or again while held down.
 
 ## Install

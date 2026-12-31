@@ -390,8 +390,14 @@ pub struct SubscriptionConfig {
     /// Day of month (1-31) for routine monthly renewals when `renew_date` is unset.
     pub renew_day: Option<u8>,
     pub auto_renew: bool,
-    /// Optional per-service monthly spend cap in USD.
+    /// Optional per-service monthly spend cap in USD (0 flags any spend above $0).
     pub monthly_cap_usd: Option<f64>,
+    /// GitHub organizations to poll alongside the authenticated user (`poller = "github"`).
+    #[serde(default)]
+    pub orgs: Vec<String>,
+    /// Emit a warning alert whenever non-zero metered/private usage is recorded this month.
+    #[serde(default)]
+    pub alert_on_usage: bool,
     /// Optional read-only poller (`manual`, `cloudflare`, `linode`, `b2`, `github`, `gemini-prepay`).
     pub poller: Option<String>,
     pub url: Option<String>,
@@ -409,6 +415,8 @@ impl Default for SubscriptionConfig {
             renew_day: None,
             auto_renew: true,
             monthly_cap_usd: None,
+            orgs: Vec::new(),
+            alert_on_usage: false,
             poller: None,
             url: None,
             note: None,
@@ -476,14 +484,28 @@ impl SubscriptionConfig {
             bail!("{}", at("renew_day must be between 1 and 31"));
         }
         if let Some(cap) = self.monthly_cap_usd
-            && !(cap > 0.0 && cap <= MAX_DEPOSIT_USD)
+            && !(0.0..=MAX_DEPOSIT_USD).contains(&cap)
         {
             bail!(
                 "{}",
                 at(&format!(
-                    "monthly_cap_usd must be above 0 and at most {MAX_DEPOSIT_USD}"
+                    "monthly_cap_usd must be between 0 and {MAX_DEPOSIT_USD}"
                 ))
             );
+        }
+        for org in &self.orgs {
+            if org.is_empty()
+                || !org
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                bail!(
+                    "{}",
+                    at(&format!(
+                        "invalid org `{org}` (use letters, digits, - and _)"
+                    ))
+                );
+            }
         }
         if let Some(p) = &self.poller
             && !SPEND_POLLERS.contains(&p.as_str())
@@ -844,6 +866,19 @@ mod tests {
         assert_eq!(cfg.subscriptions["proton"].name("proton"), "Proton");
         assert_eq!(cfg.subscriptions["proton"].cadence, Cadence::Annual);
 
+        std::fs::write(
+            &p,
+            "[subscriptions.github]\nmonthly_cap_usd = 0.0\nalert_on_usage = true\norgs = [\"TwinSpear-Games\", \"Lamproom\"]\npoller = \"github\"\n",
+        )
+        .unwrap();
+        let gh_cfg = Config::load(&p).unwrap();
+        assert_eq!(gh_cfg.subscriptions["github"].monthly_cap_usd, Some(0.0));
+        assert!(gh_cfg.subscriptions["github"].alert_on_usage);
+        assert_eq!(
+            gh_cfg.subscriptions["github"].orgs,
+            vec!["TwinSpear-Games", "Lamproom"]
+        );
+
         for bad in [
             "[budget]\nmonthly_cap_usd = -1.0",
             "[budget]\nspike_pct = 50",
@@ -852,7 +887,8 @@ mod tests {
             "[subscriptions.x]\namount_usd = nan",
             "[subscriptions.x]\npoller = \"magic\"",
             "[subscriptions.x]\nrenew_day = 0",
-            "[subscriptions.x]\nmonthly_cap_usd = 0.0",
+            "[subscriptions.x]\nmonthly_cap_usd = -1.0",
+            "[subscriptions.x]\norgs = [\"bad/org\"]",
         ] {
             std::fs::write(&p, bad).unwrap();
             assert!(Config::load(&p).is_err(), "accepted: {bad}");
