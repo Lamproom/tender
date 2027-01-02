@@ -90,7 +90,7 @@
 .abbr {
     font-size: 0.82em;
     font-weight: bold;
-    padding: 1px 5px;
+    padding: 0.14em 0.45em 0.10em 0.45em;
     border-radius: 4px;
     background-color: alpha(@ba_hint, 0.6);
     color: @ba_dim;

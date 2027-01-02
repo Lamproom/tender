@@ -516,7 +516,8 @@ impl SpendWindow {
         header.root.append(&top_btns);
         topbar.append(&header.root);
 
-        let tabs = Tabs::new(&WinTab::ALL, false);
+        let tabs = Tabs::new(&WinTab::ALL, true);
+        tabs.set_compact(true);
         tabs.select(opts.tab);
         topbar.append(tabs.widget());
         root.append(&topbar);

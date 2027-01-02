@@ -94,6 +94,8 @@ impl Tab {
 /// The drawer's contents and what it does; [`Drawer`] is the window they open in.
 pub struct Board {
     d: Rc<Drawer>,
+    #[cfg(test)]
+    panel: gtk::Box,
     tx: Sender<Msg>,
     paths: Paths,
     cfg: RefCell<Config>,
@@ -215,7 +217,8 @@ impl Board {
         header.set_sub("Generation fuel");
         header.set_tone(Status::Idle, "IDLE");
         let notice = Notice::new();
-        let tabs = Tabs::new(&Tab::ALL, false);
+        let tabs = Tabs::new(&Tab::ALL, true);
+        tabs.set_compact(true);
         tabs.select(Tab::Overview);
 
         let content = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -295,6 +298,8 @@ impl Board {
 
         let board = Rc::new(Self {
             d,
+            #[cfg(test)]
+            panel,
             tx,
             paths,
             cfg: RefCell::new(cfg),
@@ -1417,6 +1422,66 @@ mod tests {
         for level in Level::ALL {
             let idle = matches!(level, Level::Idle | Level::Spent);
             assert_eq!(status_of(level.class()) == Status::Idle, idle, "{level:?}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated display (xvfb-run / broadway)"]
+    fn drawer_audit_fits_width_and_font_floor() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let app = gtk::Application::new(None::<&str>, gtk::gio::ApplicationFlags::NON_UNIQUE);
+        let _ = app.register(None::<&gtk::gio::Cancellable>);
+        let ctx = glib::MainContext::default();
+        let pump = |ms: u64| {
+            let done = Rc::new(Cell::new(false));
+            let d = done.clone();
+            glib::timeout_add_local_once(Duration::from_millis(ms), move || d.set(true));
+            while !done.get() {
+                ctx.iteration(true);
+            }
+        };
+        let Some(display) = gdk::Display::default() else {
+            return;
+        };
+        for (scale_name, scale, is_large) in [
+            ("default", bar_anchor::config::Scale::Default, false),
+            ("large", bar_anchor::config::Scale::Large, true),
+        ] {
+            let bcfg = bar_anchor::config::Config {
+                scale,
+                ..bar_anchor::config::Config::default()
+            };
+            let prov = gtk::CssProvider::new();
+            if is_large {
+                prov.load_from_string(&bar_anchor::look::base_css_for(&bcfg));
+                gtk::style_context_add_provider_for_display(
+                    &display,
+                    &prov,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION + 5,
+                );
+            }
+            let (tx, _rx) = async_channel::unbounded();
+            let b = Board::new(&app, tx, true);
+            if is_large {
+                b.d.window().add_css_class("scale-large");
+            }
+            b.d.window().present();
+            let base_w = f64::from(b.cfg.borrow().bar.drawer_width.max(368));
+            let cap = bcfg.effective_width(base_w).round() as i32;
+            let floor = bar_anchor::kit::DEFAULT_FONT_FLOOR_PX * scale.factor();
+            for tab in [Tab::Overview, Tab::Resets, Tab::Ledger] {
+                b.set_tab(tab);
+                pump(40);
+                let ctx_name = format!("{scale_name}/{tab:?}");
+                bar_anchor::kit::assert_width_fit(&b.panel, cap, &ctx_name);
+                bar_anchor::kit::assert_font_floor(&b.panel, floor, &ctx_name);
+            }
+            b.d.window().destroy();
+            if is_large {
+                gtk::style_context_remove_provider_for_display(&display, &prov);
+            }
         }
     }
 }
